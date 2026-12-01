@@ -1,6 +1,6 @@
 {
 	"name": "@wso2/pipit",
-	"version": "0.1.0",
+	"version": "0.2.0",
 	"publishConfig": {
 		"access": "public"
 	},
@@ -38,6 +38,6 @@
 	],
 	"dependencies": {
 		"@earendil-works/pi-coding-agent": "1.7.0",
-		"@wso2/pipit-extension": "0.1.0"
+		"@wso2/pipit-extension": "0.2.0"
 	}
 }

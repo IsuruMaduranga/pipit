@@ -1,6 +1,6 @@
 {
 	"name": "@wso2/pipit-extension",
-	"version": "0.1.0",
+	"version": "0.2.0",
 	"description": "Pipit (code name) as a pi package: the WSO2 Integrator coding agent on your own pi install. For the bundled app, install `@wso2/pipit` instead.",
 	"keywords": [
 		"wso2",
