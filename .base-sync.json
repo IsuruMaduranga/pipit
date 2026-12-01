@@ -1,7 +1,7 @@
 {
-	"source": "/Users/isuruWij/ml/pincer-agent",
-	"ref": "origin/master",
-	"commit": "e56de0396f847cadfafb87f53f37f76c806f60e2",
+	"source": "https://github.com/IsuruMaduranga/one-code.git",
+	"ref": "dev",
+	"commit": "180a7748b774a4f1e6157b45822719b4cd5cd0d7",
 	"own": [
 		"working-docs/",
 		".claude/"
