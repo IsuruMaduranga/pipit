@@ -17,9 +17,10 @@ import { domainToASCII } from "node:url";
 import { analyzeShellCommand, gateKnowsCommand, INLINE_SCRIPT_SHELLS, inlineShellScripts, isUnknownTilde, leadTokens, movesDirectory, namesWrite, parseCommand, programName, resolvePayload, type ShellEvidence } from "../shell/shell-analysis.ts";
 import { pathArgument, resolveForContainment, toAbsolute, toAbsoluteBash } from "../shell/paths.ts";
 import { isSensitivePath } from "../shell/sensitive.ts";
+import { isPreapprovedUrl } from "./preapproved-hosts.ts";
 import { isProtectedPath, isWritingTool } from "./protected-paths.ts";
 import { normalizeToolPath } from "./tool-path.ts";
-import { powershellTreeContainedEdits, powershellTreeNamesWrite, powershellTreeUnlistedOnly } from "../shell/powershell-tree.ts";
+import { powershellTreeContainedEdits, powershellTreeNamesWrite, powershellTreeRedirectsToFile, powershellTreeUnlistedOnly } from "../shell/powershell-tree.ts";
 import type { PowerShellParse } from "../shell/powershell-parser.ts";
 import {
 	canonicalCommandName,
@@ -945,6 +946,16 @@ function matchesDomainPattern(pattern: string, host: string): boolean {
 	return new RegExp(`^${subdomains ? "(?:[^.:]+\\.)+" : ""}${source}$`).test(candidate);
 }
 
+/** Whether `url` is already the https URL web_fetch fetches, in `URL`'s canonical spelling. */
+function spelledAsFetched(url: string): boolean {
+	try {
+		const parsed = new URL(url);
+		return parsed.protocol === "https:" && parsed.href === url;
+	} catch {
+		return false;
+	}
+}
+
 /** Domain rules match normalized hosts; other patterns are globs over the whole URL. */
 function matchesUrlPattern(pattern: string, url: string): boolean {
 	const domain = pattern.match(/^domain:(.+)$/)?.[1]?.trim();
@@ -1284,6 +1295,16 @@ export interface DecideInput {
 	 */
 	blockReadsOutsideWorkingDirectories?: boolean;
 	/**
+	 * A `SendMessage` to another session: its `to` starts with `peer:`
+	 * (lib/peers/address.ts `isPeerSend`, which the caller runs on the call's own
+	 * input, the bytes the tool routes on). `SendMessage` is auto-allowed because
+	 * the agent it reaches is this session's child and inherits its mode. A peer
+	 * is another session with its own mode and its own user prompts, so a send
+	 * to one asks outside auto mode and is classified in it. An allow rule the
+	 * user wrote for `SendMessage` still allows it outside auto mode.
+	 */
+	peerSend?: boolean;
+	/**
 	 * Documentation the harness ships and reads (lib/agents/guide-docs.ts: One Code's
 	 * user guide, the running pi's docs and examples), absolute and resolved.
 	 * A read inside one is allowed like a working-directory read, on every model
@@ -1321,6 +1342,8 @@ export interface Decision {
 		| "sandboxed"
 		/** A read tool outside the working space, allowed unclassified in auto mode (Claude Code's safe allowlist). */
 		| "outside-read"
+		/** A web_fetch of a preapproved documentation page (preapproved-hosts.ts), once no rule decided it. */
+		| "preapproved"
 		/** A read tool outside the working space, refused by `blockReadsOutsideWorkingDirectories`. */
 		| "blocked-outside-read"
 		/** A read, or an acceptEdits write, whose path is outside the working directory. */
@@ -1898,7 +1921,13 @@ export function decide(params: DecideInput): Decision {
 				? findBashAllowRule(usableAllow, subject, tool, { readOnly: readOnlyShell, readsNoFile: readsNoFileShell })
 				: undefined
 			: usableAllow.find((r) => ruleMatches(r, toolName, subject, cwd));
-	if (allowRule) {
+	// A PowerShell allow rule never covers a redirection into a file: the line
+	// goes on to the checks below (the contained-edit check, the prompt, the
+	// classifier), which judge where it writes. Without PowerShell's parse any
+	// `>` counts as one.
+	const powershellRedirect =
+		subjectKind(tool) === "command" && subject !== undefined && normalizeToolName(tool) === "powershell" && (params.powershellParse ? powershellTreeRedirectsToFile(params.powershellParse) : subject.includes(">"));
+	if (allowRule && !powershellRedirect) {
 		// Claude Code's path constraints, checked before any allow rule: a rule
 		// for the command never covers a redirect outside the working space
 		// (`Bash(echo:*)` and `echo … >> ~/.zshrc`), or onto a protected path.
@@ -1956,6 +1985,13 @@ export function decide(params: DecideInput): Decision {
 		if (!evidence.writes.some((write) => isProtected(write.absolute, write.resolved)) && !writesUnderFamilyRule(familyTargets(evidence))) return { decision: "allow", cause: "sandboxed" };
 	}
 
+	// A page on a preapproved documentation site is fetched without asking once
+	// no rule decided the call, as Claude Code does, in auto mode too on every
+	// model (Claude Code's local classifier path skips it the same way). Only a
+	// URL already spelled as fetched (https, canonical) counts: a glob rule
+	// matches the raw spelling, so `http://` or an uppercase host would slip past it.
+	if (tool === "web_fetch" && subject && spelledAsFetched(subject) && isPreapprovedUrl(subject)) return { decision: "allow", cause: "preapproved" };
+
 	if (mode === "auto" && (DELEGATION_TOOLS.has(tool) || CLASSIFY_IN_AUTO_TOOLS.has(tool))) {
 		return { decision: "classify", cause: "mode" };
 	}
@@ -1990,6 +2026,10 @@ export function decide(params: DecideInput): Decision {
 		}
 		return outsideWorkingDir();
 	}
+	// A message to another session leaves this one (`DecideInput.peerSend`): never
+	// the auto-allow below. Auto mode does not get here: a `SendMessage` is a
+	// delegation, which the line above already sent to the classifier.
+	if (params.peerSend) return askOrDeny();
 	if (isAutoAllowedTool(toolName, tool)) return { decision: "allow", cause: "tier" };
 	// Auto mode skips the classifier for an edit acceptEdits would allow, on a
 	// model that gets Claude Code's fast paths: anywhere in the working space,

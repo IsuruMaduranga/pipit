@@ -11,6 +11,7 @@ import { createAgentSession, DefaultResourceLoader, ModelRuntime, parseArgs, Ses
 import { Type } from "typebox";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { parseToolFlags, piRegisters, piToolFilter, piToolFilterKey } from "../../extensions/lib/profile/pi-tool-flags.ts";
+import { checkBrand, productBrand } from "../../extensions/lib/profile/brand.mjs";
 import { withoutOff } from "../../extensions/lib/profile/live-tools.ts";
 import { activeProfile, launchToolFilter, PRODUCT_DIR, PROFILE_DIR, profileKey, resolveProfile, setActiveProfileForTest } from "../../extensions/lib/profile/profile.ts";
 import type { Profile } from "../../extensions/lib/profile/profile-contract.ts";
@@ -58,6 +59,13 @@ const piParsed = (args: string[]) => {
 	return { ...(tools ? { tools } : {}), ...(noTools ? { noTools } : {}), ...(excludeTools ? { excludeTools } : {}) };
 };
 
+it("reserves pi's long launch flags when a product names a profile", () => {
+	// Pi takes --agent-dir before its argument parser runs.
+	for (const flag of ["--agent-dir", ...piFlags().filter((arg) => arg.startsWith("--") && arg !== "--")]) {
+		expect(() => checkBrand({ ...productBrand, profiles: [flag.slice(2)], defaultProfile: undefined }), flag).toThrow(`\`${flag}\` is already a launch flag`);
+	}
+});
+
 describe("pi's tool flags, as the arguments carry them", () => {
 	it("are read as pi's parser reads them, after every flag it knows", () => {
 		const flags = piFlags();
@@ -67,6 +75,24 @@ describe("pi's tool flags, as the arguments carry them", () => {
 				const args = [flag, ...rest];
 				expect(parseToolFlags(args), args.join(" ")).toEqual(piParsed(args));
 			}
+		}
+	});
+
+	it("are read after --agent-dir and its argument are taken out, as pi 1.7.0 does before parsing", async () => {
+		const { applyAgentDirArg } = (await import(join(import.meta.dirname, "..", "..", "node_modules", "@earendil-works", "pi-coding-agent", "dist", "cli", "agent-dir-arg.js"))) as {
+			applyAgentDirArg: (args: string[]) => { kind: string; args: string[] };
+		};
+		// pi's function also sets the variable: put it back.
+		const saved = process.env.PI_CODING_AGENT_DIR;
+		try {
+			for (const args of [["--agent-dir", "/x", "-t", "read"], ["--agent-dir", "-t", "read"], ["-t", "--agent-dir", "/x"], ["--agent-dir", "-nt"], ["--session-dir", "--agent-dir", "/x", "-t", "read"], ["--", "--agent-dir", "/x", "-t", "read"]]) {
+				const taken = applyAgentDirArg([...args]);
+				expect(taken.kind, args.join(" ")).toBe("ok");
+				expect(parseToolFlags(args), args.join(" ")).toEqual(piParsed(taken.args));
+			}
+		} finally {
+			if (saved === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = saved;
 		}
 	});
 

@@ -1,6 +1,6 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { commandLaunch, isBatchFile, quoteForCmd } from "../../extensions/lib/shell-run/command-launch.ts";
 import { whichOnPath } from "../../extensions/lib/shell-run/which.ts";
@@ -76,6 +76,16 @@ describe("whichOnPath for a command spelled with a directory", () => {
 	const dir = mkdtempSync(join(tmpdir(), "which-ext-"));
 	afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
+	it("skips a directory named like a command and finds the next executable", () => {
+		const name = "tool.cmd";
+		const later = join(dir, "bin");
+		mkdirSync(join(dir, name));
+		mkdirSync(later);
+		writeFileSync(join(later, name), "@echo off\r\n", { mode: 0o755 });
+		expect(whichOnPath(name, { PATH: dir })).toBeUndefined();
+		expect(whichOnPath(name, { PATH: [dir, later].join(delimiter) })).toBe(join(later, name));
+	});
+
 	it("applies PATHEXT on Windows (node_modules/.bin/tsserver is tsserver.cmd on disk) and only the literal name elsewhere", () => {
 		writeFileSync(join(dir, "probe.cmd"), "@echo off\r\n", { mode: 0o755 });
 		const spelled = join(dir, "probe");
@@ -102,8 +112,17 @@ describe("whichOnPath on Windows with npm's three shims side by side", () => {
 		expect(whichOnPath(join(dir, "tsls"), env, "win32")).toBe(join(dir, "tsls.cmd"));
 	});
 
+	it("skips an extensionless script when the Windows shim is farther down PATH or absent", () => {
+		const scripts = join(dir, "scripts");
+		mkdirSync(scripts);
+		writeFileSync(join(scripts, "tsls"), "#!/bin/sh\n", { mode: 0o755 });
+		expect(whichOnPath("tsls", { ...env, PATH: [scripts, dir].join(delimiter) }, "win32")).toBe(join(dir, "tsls.cmd"));
+		expect(whichOnPath("tsls", { ...env, PATH: scripts }, "win32")).toBeUndefined();
+	});
+
 	it("still takes a name spelled with its extension as-is", () => {
 		expect(whichOnPath("tsls.cmd", env, "win32")).toBe(join(dir, "tsls.cmd"));
+		expect(whichOnPath("tsls.cmd", { ...env, PATHEXT: ".EXE" }, "win32")).toBe(join(dir, "tsls.cmd"));
 	});
 
 	it("reads PATH and PATHEXT by any key case, the shape a spread of process.env has on Windows", () => {

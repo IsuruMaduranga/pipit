@@ -110,17 +110,16 @@ function sendsContent(content: unknown): boolean {
 }
 
 /**
- * The context messages of entries in branch order, as pi projects them: an
+ * The conversation in branch order, as pi prepares it for compaction: an
  * omitted entry contributes nothing, a replaced one its replacement content
- * (`buildSessionProjection` in pi 0.87 and later; earlier pi has no edits), and
- * an older compaction entry inside the span nothing (only the newest
- * compaction's summary is context).
+ * (`buildSessionProjection` in pi 0.87 and later). Earlier compactions and
+ * system prompt or tool updates are separate from the conversation.
  */
 export function spanMessages<E extends CutEntry, M extends { role: string }>(span: readonly E[], all: readonly E[], toMessages: (entry: E) => M[]): M[] {
 	const edits = contextEdits(all);
 	return span.flatMap((entry) => {
 		if (entry.type === "compaction" || entry.type === "context_edit") return [];
-		const messages = toMessages(entry);
+		const messages = toMessages(entry).filter((message) => message.role !== "system");
 		if (!edits.has(entry.id)) return messages;
 		const replacement = edits.get(entry.id);
 		if (!replacement) return [];
@@ -133,6 +132,12 @@ export function spanMessages<E extends CutEntry, M extends { role: string }>(spa
 			return { ...message, content };
 		});
 	});
+}
+
+/** Whether any message stays verbatim after the summary: the entries from the first kept one on project to at least one. */
+export function keepsMessages<E extends CutEntry, M extends { role: string }>(entries: readonly E[], firstKeptEntryId: string, toMessages: (entry: E) => M[]): boolean {
+	const index = entries.findIndex((entry) => entry.id === firstKeptEntryId);
+	return index >= 0 && spanMessages(entries.slice(index), entries, toMessages).length > 0;
 }
 
 /**

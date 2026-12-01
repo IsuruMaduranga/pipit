@@ -15,6 +15,8 @@
 import { childWriteWatcher } from "../../lib/agents/child-writes.ts";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
+import { toolResultsDir } from "../../lib/request/persisted-output.ts";
+import { WEB_FETCH_AGENT } from "../../lib/agents/web-fetch-agent.ts";
 import { type AgentSession, type ExtensionAPI, type ExtensionError, getAgentDir, SessionManager, SettingsManager, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { Api, Message, Model } from "@earendil-works/pi-ai";
 import { whenAborted } from "../../lib/core/abort.ts";
@@ -22,7 +24,7 @@ import { type AgentLoaderOptions, buildAgentLoader, createSharedModelRuntime, di
 import { agentPromptIdentity, PrefixWarmGate, prefixWarmKey, type Release } from "../../lib/side-calls/prefix-warm-gate.ts";
 import type { PermissionBridge } from "../../lib/agents/subagent-gate.ts";
 import type { HookBridge } from "../../lib/agents/hook-bridge.ts";
-import { findConfigured, modelSpec } from "../../lib/models/model-policy.ts";
+import { modelSpec } from "../../lib/models/model-policy.ts";
 import { isModelUnavailableError } from "../../lib/models/classifier-model.ts";
 import { toolLive } from "../../lib/profile/profile.ts";
 import { type LevelOwnership, tierThinkingAt } from "../../lib/models/tier-thinking.ts";
@@ -69,13 +71,31 @@ const WALL_CLOCK_CAP_MS = 30 * 60 * 1000;
 /**
  * Tools the runtime injects into a child; the permission gate must never gate
  * them. `SubagentHandback` only returns the child's report to its caller.
- * `Agent` is the injected child-spawn tool (index.ts) — the spawn itself
+ * `Agent` is the injected child-spawn tool (nested-agent-tool.ts) — the spawn itself
  * is free (matching the main conversation's auto-allowed Agent tool); every
  * tool call the spawned grandchild makes still runs through the real gate.
  */
 const NEVER_GATE = new Set(["structured_output", "SendMessage", SUBAGENT_HANDBACK, "Agent"]);
 
 type Session = AgentSession;
+
+/**
+ * The child receives the identity assigned during built-in registration.
+ * A user or project definition that replaces web-fetch by name keeps ordinary fetch results.
+ */
+export function builtInAgentName(agent: Pick<AgentDefinition, "name" | "source"> | undefined): string | undefined {
+	return agent?.source === "built-in" ? agent.name : undefined;
+}
+
+/**
+ * The built-in web-fetch agent's turns carry the saved-files note for the
+ * hand-back: its web_fetch saves binary bodies beside the child's own
+ * persisted outputs (tools/web-fetch/index.ts), so that is the folder named.
+ */
+function trackWebFetchSaves(tracker: SessionTurnTracker, spec: Pick<ChildSessionSpec, "agent" | "cwd">, session: Session): void {
+	if (builtInAgentName(spec.agent) !== WEB_FETCH_AGENT) return;
+	tracker.trackSavedWebFiles(toolResultsDir({ cwd: spec.cwd, sessionManager: session.sessionManager }));
+}
 
 /** The fields buildChildSession needs — the common subset of a blocking and a resident run. */
 interface ChildSessionSpec {
@@ -155,7 +175,7 @@ export interface ResidentRunOptions extends Omit<ChildSessionSpec, "sessionFile"
  */
 export function newChildSessionManager(spec: Pick<ChildSessionSpec, "cwd" | "forkFrom" | "forkMessages" | "sessionFile" | "sessionDir">): SessionManager {
 	// The resume cwd is passed explicitly: a worktree run's persisted cwd may
-	// be gone by the time it is messaged (index.ts substitutes the parent cwd).
+	// be gone by the time it is messaged (send-message.ts substitutes the parent cwd).
 	if (spec.sessionFile) return SessionManager.open(spec.sessionFile, undefined, spec.cwd);
 	// pi writes a session file with its first assistant reply, so a parent with
 	// no transcript yet (or run with --no-session) has nothing to clone.
@@ -186,14 +206,11 @@ export function applyChildTierDefault(session: Pick<AgentSession, "model" | "set
 }
 
 /**
- * Whether pi has already ended the turn's run: it started (`agent_start`) and
- * the session is idle again, while pi still awaits the child's `agent_settled`
- * handlers before the settle event reaches the tracker. A kill in that window
- * cuts nothing short, so the turn keeps its real outcome; before the run starts
- * (queued behind the prefix gate) the session is idle too, but it never ran.
+ * A stop during startup or active work cuts the turn short. Once pi is idle
+ * after agent_start, the turn keeps its outcome while its settle handlers run.
  */
-function settledInPi(tracker: SessionTurnTracker, session: Pick<Session, "isIdle"> | undefined): boolean {
-	return tracker.runStarted && session?.isIdle === true;
+function markInterruptedTurn(tracker: SessionTurnTracker, session: Pick<Session, "isIdle"> | undefined, reason?: AbortReason): void {
+	if (!tracker.runStarted || !session?.isIdle) tracker.markAborted(reason);
 }
 
 /** Prepend a one-time spawn note (e.g. a model fallback) to an outcome's output. */
@@ -361,8 +378,13 @@ export class SubagentRuntime {
 	 * hiding it (SUBAGENT-REVIEW M6).
 	 */
 	private async resolveModel(spec: string): Promise<Model<Api>> {
-		let found = findConfigured([...this.modelRuntime.getAvailableSnapshot()], spec);
-		if (!found) found = findConfigured([...(await this.modelRuntime.getAvailable())], spec);
+		const exact = () => this.modelRuntime.getAvailableSnapshot().find((model) => modelSpec(model) === spec);
+		let found = exact();
+		if (!found) {
+			const [provider] = spec.split("/", 1);
+			await this.modelRuntime.refresh({ providers: [provider], allowNetwork: false });
+			found = exact();
+		}
 		if (!found) throw new Error(`model ${spec} not found in the subagent runtime's catalog`);
 		return found;
 	}
@@ -383,6 +405,7 @@ export class SubagentRuntime {
 			cwd: this.baseCwd,
 			agentDir: getAgentDir(),
 			systemPrompt,
+			agentName: fork ? undefined : builtInAgentName(spec.agent),
 			neverGate: NEVER_GATE,
 			extraExtensionPaths: childExtensionPaths(),
 			// Every child hands back through SubagentHandback (deferred in a fork,
@@ -603,17 +626,14 @@ export class SubagentRuntime {
 	run(options: SubagentRunOptions): ChildHandle {
 		const tracker = new SessionTurnTracker();
 		let session: Session | undefined;
+		const abortWith = (reason?: AbortReason) => {
+			markInterruptedTurn(tracker, session, reason);
+			void session?.abort();
+		};
 
 		const result: Promise<ChildOutcome> = (async () => {
 			let unsubscribe: (() => void) | undefined;
 			let spawnNote: string | undefined;
-			// Every way this turn can be cut short marks the tracker first, so the
-			// outcome read after prompt() resolves reports "terminated", never the
-			// partial text as a clean completion (M3).
-			const abortWith = (reason?: AbortReason) => {
-				tracker.markAborted(reason);
-				void session?.abort();
-			};
 			const unhookAbort = whenAborted(options.signal, () => abortWith());
 			const wallClock = setTimeout(() => abortWith("wallClock"), WALL_CLOCK_CAP_MS);
 			wallClock.unref?.();
@@ -625,6 +645,7 @@ export class SubagentRuntime {
 				// SendMessage resume path consume it with a bare .then().
 				const built = await this.buildChildSession(options, tracker, options.background === true);
 				session = built.session;
+				trackWebFetchSaves(tracker, options, session);
 				spawnNote = built.note;
 				unsubscribe = this.wireTracker(session, tracker, options.onProgress, undefined, options.sink);
 				// A resume continues a unique history; only a fresh run shares a prefix.
@@ -633,18 +654,19 @@ export class SubagentRuntime {
 					// abort() is a no-op before the prompt starts. Every cancellation
 					// source (signal, kill, wall-clock cap) marks the tracker first,
 					// including one that landed during construction or the prefix wait.
-					if (tracker.aborted) throw new Error("cancelled before the first request was sent");
 					// No template/command expansion: a task starting with "/" is text, not
 					// a command lookup (pi's own sendUserMessage does the same — L2).
-					await session.prompt(options.task, { expandPromptTemplates: false });
+					if (!tracker.aborted) await session.prompt(options.task, { expandPromptTemplates: false });
 				} finally {
 					releasePrefix?.(false);
 				}
 				return withNote(tracker.turnOutcome(), spawnNote);
 			} catch (error) {
+				if (tracker.aborted) return withNote(tracker.turnOutcome(), spawnNote);
 				// Keep the fallback note if the model was swapped before the turn failed.
 				return withNote(
-					{ output: subagentResultText().failure({ kind: "failed", osMessage: (error as Error).message }), toolCalls: tracker.toolCalls, usage: tracker.usage, actions: tracker.actions, failed: true },
+					// The turn's own note too: a web-fetch agent may have saved files before the failure.
+					{ output: subagentResultText().failure({ kind: "failed", osMessage: (error as Error).message }), toolCalls: tracker.toolCalls, usage: tracker.usage, actions: tracker.actions, failed: true, harnessNote: tracker.turnOutcome().harnessNote },
 					spawnNote,
 				);
 			} finally {
@@ -657,12 +679,7 @@ export class SubagentRuntime {
 
 		return {
 			result,
-			kill: () => {
-				// A run pi has already ended finished on its own: prompt() is only
-				// waiting on the settle handlers, so its outcome stays the real one.
-				if (!settledInPi(tracker, session)) tracker.markAborted();
-				void session?.abort();
-			},
+			kill: () => abortWith(),
 			snapshot: () => ({ toolCalls: tracker.toolCalls, text: tracker.turnText, usage: tracker.usage }),
 		};
 	}
@@ -680,10 +697,12 @@ export class SubagentRuntime {
 		const tracker = new SessionTurnTracker();
 		const built = await this.buildChildSession(options, tracker, true);
 		const session = built.session;
+		trackWebFetchSaves(tracker, options, session);
 		let spawnNote = built.note;
 		let exited = false;
 		let exitPromise: Promise<void> | undefined;
 		let turnActive = false;
+		const canStartTurn = () => !turnActive && !tracker.runStarted && session.isIdle;
 		let firstTurn = true;
 		let turnTimer: ReturnType<typeof setTimeout> | undefined;
 		const clearTurnCap = () => {
@@ -710,6 +729,8 @@ export class SubagentRuntime {
 			tracker,
 			options.onProgress,
 			() => {
+				// A deadline can report early. Only this event releases the tracker for the next turn.
+				tracker.runStarted = false;
 				finishTurn(tracker.turnOutcome());
 				releasePending();
 			},
@@ -729,6 +750,7 @@ export class SubagentRuntime {
 		 * and dispatched by finishTurn as the next turn (SUBAGENT-REVIEW L6).
 		 */
 		let pendingSend: string | undefined;
+		const busy = () => turnActive || pendingSend !== undefined || !session.isIdle;
 		const startTurn = (message: string): void => {
 			tracker.beginTurn();
 			turnActive = true;
@@ -740,7 +762,7 @@ export class SubagentRuntime {
 				turnTimer = setTimeout(() => {
 					// Same rationale as kill(): the abort settles through the normal
 					// turn path, which would report the capped turn as a completion.
-					tracker.markAborted("wallClock");
+					markInterruptedTurn(tracker, session, "wallClock");
 					finishTurn(tracker.turnOutcome());
 					void session.abort();
 				}, WALL_CLOCK_CAP_MS);
@@ -771,17 +793,21 @@ export class SubagentRuntime {
 			// A prompt that can't even start (no API key, bad model) rejects; surface
 			// it as a failed turn instead of leaving the caller waiting forever.
 			void prompting.catch((error) => {
+				const { toolCalls, usage, actions, harnessNote } = tracker.turnOutcome();
 				finishTurn({
 					output: subagentResultText().failure({ kind: "turnNotStarted", osMessage: (error as Error).message }),
-					toolCalls: tracker.toolCalls,
-					usage: tracker.usage,
-					actions: tracker.actions,
+					toolCalls,
+					usage,
+					actions,
 					failed: true,
+					harnessNote,
 				});
+				// A prompt rejected before agent_start has no settle event to release its queued follow-up.
+				releasePending();
 			});
 		};
 		const releasePending = () => {
-			if (pendingSend === undefined || exited || turnActive || !session.isIdle) return;
+			if (pendingSend === undefined || exited || !canStartTurn()) return;
 			const message = pendingSend;
 			pendingSend = undefined;
 			startTurn(message);
@@ -792,11 +818,11 @@ export class SubagentRuntime {
 				// Gate on our own synchronous turnActive flag, not session.isIdle alone:
 				// isIdle only flips deep inside prompt() after real awaits, so two rapid
 				// sends could both see an idle session and issue concurrent prompts.
-				if (!turnActive && session.isIdle) {
+				if (canStartTurn()) {
 					startTurn(message);
 					return "started";
 				}
-				if (turnActive && session.isIdle) {
+				if (session.isIdle || (!turnActive && tracker.runStarted)) {
 					// Settle window (see pendingSend). Only one message can ride it; a
 					// second one joins the held one as the same next turn.
 					pendingSend = pendingSend === undefined ? message : `${pendingSend}\n\n${message}`;
@@ -815,7 +841,7 @@ export class SubagentRuntime {
 					session.sessionManager.appendCustomEntry(customType, data);
 				},
 			},
-			busy: () => turnActive || !session.isIdle,
+			busy,
 			exited: () => exited,
 			kill: () => {
 				if (exited) return exitPromise ?? Promise.resolve();
@@ -826,7 +852,7 @@ export class SubagentRuntime {
 				// without this a killed run notifies as if it finished cleanly. A turn
 				// pi has already ended (its settle event not yet here) finished on its
 				// own, and is reported as it ended: the kill cut nothing short.
-				if (!settledInPi(tracker, session)) tracker.markAborted();
+				markInterruptedTurn(tracker, session);
 				finishTurn(tracker.turnOutcome());
 				// onExit only after the abort settles: it triggers worktree cleanup,
 				// which must not race an aborting session still writing files. The
@@ -841,7 +867,7 @@ export class SubagentRuntime {
 					}));
 			},
 			release: () => {
-				if (exited || turnActive || !session.isIdle) return;
+				if (exited || busy()) return;
 				exited = true;
 				discard();
 				options.onExit?.();

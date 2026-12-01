@@ -61,6 +61,30 @@ describe("SessionTurnTracker", () => {
 		expect(t.turnText).toBe("second");
 	});
 
+	it("keeps a finished report's usage while the resident works on its next turn", () => {
+		const tracker = new SessionTurnTracker();
+		tracker.beginTurn();
+		tracker.process(assistantEnd("first", { totalTokens: 30, cost: { total: 0.01 } }));
+		tracker.process(settled);
+		const first = tracker.turnOutcome();
+
+		tracker.beginTurn();
+		tracker.process(assistantEnd("second", { totalTokens: 70, cost: { total: 0.02 } }));
+		tracker.process(settled);
+		expect(tracker.turnOutcome().usage).toMatchObject({ total: 100, cost: 0.03 });
+		expect(first.usage).toMatchObject({ total: 30, cost: 0.01 });
+	});
+
+	it("includes the final provider usage in a stopped turn's pending report", () => {
+		const tracker = new SessionTurnTracker();
+		tracker.beginTurn();
+		tracker.markAborted();
+		const stopped = tracker.turnOutcome();
+		tracker.process(assistantEnd("", { totalTokens: 17 }, "aborted"));
+		tracker.process(settled);
+		expect(stopped.usage.total).toBe(17);
+	});
+
 	it("captures a provider error and clears it on a later successful message", () => {
 		const t = new SessionTurnTracker();
 		t.beginTurn();
@@ -154,3 +178,39 @@ describe("turnFailureExtension", () => {
 		expect(t.harnessStop).toBe("The model kept repeating text.");
 	});
 });
+
+describe("SessionTurnTracker and the web-fetch agent's saved files", () => {
+	const fetchEnd = (savedFile?: string, toolName = "web_fetch") => ({ type: "tool_execution_end", toolName, result: { details: savedFile ? { savedFile } : {} } });
+
+	it("puts the turn's saved files in the outcome's note, once each, and starts over each turn", () => {
+		const t = new SessionTurnTracker();
+		t.trackSavedWebFiles("/r/tool-results");
+		t.beginTurn();
+		t.process(fetchEnd("/r/tool-results/webfetch-1-a.pdf"));
+		t.process(fetchEnd("/r/tool-results/webfetch-1-a.pdf"));
+		t.process(fetchEnd("/elsewhere/x.pdf", "bash"));
+		t.process(assistantEnd("A PDF."));
+		t.process(settled);
+		const note = t.turnOutcome().harnessNote ?? "";
+		expect(note).toContain("\n- /r/tool-results/webfetch-1-a.pdf\n");
+		expect(note.match(/webfetch-1-a\.pdf/g)).toHaveLength(1);
+		expect(note).not.toContain("/elsewhere");
+		expect(t.turnOutcome().output).toBe("A PDF.");
+
+		t.beginTurn();
+		t.process(fetchEnd());
+		t.process(assistantEnd("A page."));
+		t.process(settled);
+		expect(t.turnOutcome().harnessNote).toContain("web_fetch saved no files during this run.");
+	});
+
+	it("adds no note for any other agent", () => {
+		const t = new SessionTurnTracker();
+		t.beginTurn();
+		t.process(fetchEnd("/r/tool-results/webfetch-1-a.pdf"));
+		t.process(assistantEnd("done"));
+		t.process(settled);
+		expect(t.turnOutcome().harnessNote).toBeUndefined();
+	});
+});
+

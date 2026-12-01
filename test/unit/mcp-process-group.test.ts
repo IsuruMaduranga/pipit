@@ -13,7 +13,7 @@ import { join, resolve } from "node:path";
 import { ReadBuffer, serializeMessage } from "@modelcontextprotocol/sdk/shared/stdio.js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ProcessGroupStdioTransport } from "../../extensions/tools/mcp/stdio-transport.ts";
-import { alive, parentAndGroup, startOwner, until } from "./helpers/process-alive.ts";
+import { alive, exited, parentAndGroup, startOwner, until } from "./helpers/process-alive.ts";
 
 /** Answers every request with an empty result; with EXIT_PROBE_STUBBORN it outlives a closed stdin (test/e2e/stubborn.mjs). */
 const SERVER = `
@@ -102,19 +102,21 @@ describe.skipIf(process.platform === "win32")("a stdio MCP server behind a launc
 		const pid = await readServerPid();
 
 		await transport.close();
-		// close() waits for the group to empty; a loaded runner can still take seconds to reap the server.
-		expect(await until(() => !alive(pid), 140)).toBe(true);
+		await expect.poll(() => exited(pid), { timeout: 7_000 }).toBe(true);
 		await closed;
 	}, 15_000);
 
-	it("gets one SIGTERM, and close() waits for it, when the launcher exits on the closed stdin", async () => {
+	it("gets one SIGTERM, and both close calls wait for it, when the launcher exits on the closed stdin", async () => {
 		// The launcher exits once its stdin closes and leaves the server, which
 		// takes half a second in its SIGTERM handler: the launcher's exit already
 		// stopped the group, so close() must not signal it again or return early.
 		const log = join(dir, "terms.log");
+		// The handler is installed before the pid file appears: the test closes the
+		// transport as soon as it reads the pid, and a SIGTERM that arrived between
+		// the two statements would end the server with nothing logged.
 		const server = [
-			`require("node:fs").writeFileSync(process.env.PID_FILE, String(process.pid));`,
 			`process.on("SIGTERM", () => { require("node:fs").appendFileSync(process.env.TERM_LOG, "TERM\\n"); setTimeout(() => process.exit(0), 500); });`,
+			`require("node:fs").writeFileSync(process.env.PID_FILE, String(process.pid));`,
 			`setInterval(() => {}, 1000);`,
 		].join("\n");
 		const transport = new ProcessGroupStdioTransport(
@@ -124,8 +126,11 @@ describe.skipIf(process.platform === "win32")("a stdio MCP server behind a launc
 		await transport.start();
 		const pid = await readServerPid();
 
+		const firstClose = transport.close();
 		await transport.close();
-		expect(alive(pid)).toBe(false);
+		const aliveAfterSecondClose = alive(pid);
+		await firstClose;
+		expect(aliveAfterSecondClose).toBe(false);
 		expect(readFileSync(log, "utf8").trim().split("\n")).toEqual(["TERM"]);
 	}, 15_000);
 

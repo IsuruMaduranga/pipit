@@ -51,8 +51,9 @@ import { webSearch } from "./text/web-search/index.ts";
 const off = { enabled: false } as const;
 
 export const profile: Profile = {
-	// Not part of the product: notebooks, published pages, scripted fan-out, worktree sessions, the setup doctor.
-	features: { notebook: false, artifacts: false, workflow: false, worktree: false, doctor: false },
+	// Not part of the product: notebooks, published pages, scripted fan-out, worktree sessions, the setup doctor,
+	// messages between sessions.
+	features: { notebook: false, artifacts: false, workflow: false, worktree: false, doctor: false, peers: false },
 	tools: {
 		// Search goes through the shell on every tier: pi's own grep, find and ls tools are off.
 		grep: off,

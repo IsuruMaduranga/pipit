@@ -242,7 +242,10 @@ function resolveAlias(
 	if (matches.length > 0) {
 		const undated = matches.filter((model) => !isSnapshotDatedId(model.id));
 		const pool = undated.length > 0 ? undated : matches;
-		return { model: pool.sort((a, b) => b.id.localeCompare(a.id))[0], how: "name" };
+		const newest = pool.sort((a, b) => b.id.localeCompare(a.id))[0];
+		// Prefer the ordinary endpoint only within the winning generation.
+		const ordinaryId = newest.id.replace(/-fast$/i, "");
+		return { model: pool.find((model) => model.id === ordinaryId) ?? newest, how: "name" };
 	}
 	if (!sessionModel) return undefined;
 	const tier = ALIAS_TIER[alias];
@@ -562,3 +565,27 @@ export function subagentModelsReminder(options: MenuOptions): string {
 	const warning = defaultCostsMoreWarning(options);
 	return subagentModelWordsInForce().menu({ lines: menu, notes: [...(setting ? [setting] : []), ...(warning ? [warning] : [])] });
 }
+
+/** A refused model choice, and what its menu is built around. */
+interface RefusedChoice {
+	configuredDefault: SubagentDefault | undefined;
+	sessionModel: Model<Api> | undefined;
+	available: Model<Api>[];
+}
+
+/** The menu's options around the default a run gets without the refused choice. */
+function refusedChoiceOptions({ configuredDefault, sessionModel, available }: RefusedChoice): MenuOptions {
+	const requireImageInput = supportsImageInput(sessionModel);
+	const fallback = resolveSubagentModel({ configuredDefault, sessionModel, available, requireImageInput });
+	return { available, sessionModel, defaultModel: fallback.model, defaultSource: fallback.source, requireImageInput };
+}
+
+/**
+ * The menu a refused model choice carries, so whoever chose can pick again:
+ * the models available, around the default a run gets without that choice.
+ * The Agent tool's two model refusals and `/subagent` show the same one.
+ */
+export const refusedChoiceMenu = (choice: RefusedChoice): string => subagentModelsReminder(refusedChoiceOptions(choice));
+
+/** The same menu as its lines, for a refusal that words the frame itself (a workflow agent's). */
+export const refusedChoiceMenuLines = (choice: RefusedChoice): string[] => subagentModelMenu(refusedChoiceOptions(choice));

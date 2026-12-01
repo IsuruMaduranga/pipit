@@ -1,7 +1,7 @@
 /**
  * lsp extension — language-server diagnostics, the way Claude Code surfaces them.
  *
- * Three behaviors:
+ * Four behaviors:
  *  1. A session-wide watcher (watcher.ts): new diagnostics — cross-file, all
  *     severities, deduplicated against what was already delivered — ride the
  *     tool result of the round that surfaced them as a raw `<new-diagnostics>`
@@ -10,7 +10,9 @@
  *     while idle (`agent_start`, so a notification-opened run gets them too).
  *     Until 2026-09-05 they went out as a custom steer message of their own
  *     (a separate user turn on the wire). Editing a file clears its
- *     delivered-set so fixed-then-reintroduced issues resurface.
+ *     delivered-set so fixed-then-reintroduced issues resurface. After an edit
+ *     or write, the built-in TypeScript server refreshes its other open
+ *     documents before checking the edited file.
  *  2. Plugin-provided servers (plugin-servers.ts): an enabled plugin's
  *     `.lsp.json` / manifest `lspServers` adds servers routed by file
  *     extension, taking precedence over the built-in table — installing the
@@ -21,9 +23,7 @@
  *     stat moved on disk, so the answer does not rest on an old copy.
  *  4. A product extension's channels (request-channel.ts) on a server the
  *     profile declares: its own requests, and its reports of files changed
- *     on disk. Only these and `lsp_diagnostics` look at the disk; the
- *     passive watcher after `edit` and `write` syncs the edited file only,
- *     as Claude Code does.
+ *     on disk.
  *
  * Claude Code has no other LSP tools; navigation goes through grep/find.
  */
@@ -36,21 +36,15 @@ import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil
 import { Type } from "typebox";
 import { deferBaseTool } from "../../lib/request/deferred.ts";
 import { absoluteFrom } from "../../lib/profile/paths.ts";
-import { defaultDiscoverRoots, discoverPlugins, pluginResources } from "../../lib/plugins/plugins.ts";
+import { defaultDiscoverRoots, discoverPlugins } from "../../lib/plugins/plugins.ts";
 import { REMINDER_CHANNEL, type ReminderPayload } from "../../lib/request/reminders.ts";
 import { toolRenderers, cutPlainText } from "../../lib/ui/tui-render.ts";
 import { type DiskChange, LspClient, type LspClientOptions, pathToUri } from "./client.ts";
 import { filterDiagnostics, formatDiagnostics, type LspDiagnostic, type SeverityFilter } from "./format.ts";
 import { describeStartFailure, INSTALL_HINTS } from "./install-hints.ts";
 import { withKeepAlive } from "../../lib/core/keep-alive.ts";
-import {
-	pluginLanguageId,
-	readManifestLspServers,
-	type ResolvedPluginServer,
-	resolveExtensionRouting,
-	resolvePluginServers,
-} from "./plugin-servers.ts";
-import { findProjectRoot, serverForPath, typescriptPreflight } from "./servers.ts";
+import { loadPluginRouting, LSP_ROUTES_CHANNEL, pluginLanguageId, type PluginRoutes, type ResolvedPluginServer } from "./plugin-servers.ts";
+import { rootForRoute, routeForExtension, typescriptPreflight } from "./servers.ts";
 import { computeDelta, DeliveredTracker, fingerprintDiagnostic, formatNewDiagnostics, markDelivered } from "./watcher.ts";
 import { registerLocalCommand } from "../../lib/ui/local-command.ts";
 import { singleFlight } from "../../lib/core/single-flight.ts";
@@ -73,18 +67,14 @@ interface ResolvedTarget {
 	command: string;
 	args: string[];
 	options: LspClientOptions;
+	/** The server from the built-in table, which can serve several document languages. */
+	builtinServerId?: string;
 	/** Set when a plugin config (not the built-in table) claimed the extension. */
 	plugin?: ResolvedPluginServer;
 	/** Set when the profile declared the server: trusted product configuration, so it starts without the project-trust prompt whatever its command. */
 	fromProfile?: true;
 	/** The profile's fix hints for this server's diagnostics (fix-hints.ts). */
 	fixHints?: ResolvedFixHints;
-}
-
-interface PluginRouting {
-	byExtension: Map<string, ResolvedPluginServer>;
-	collisions: string[];
-	diagnostics: string[];
 }
 
 function lspExtension(pi: ExtensionAPI) {
@@ -98,33 +88,16 @@ function lspExtension(pi: ExtensionAPI) {
 
 	// Built lazily on the first file touched — never at session_start
 	// (findings §15: serial session_start work delays the prompt).
-	let routing: PluginRouting | undefined;
-	const pluginRouting = (cwd: string): PluginRouting => (routing ??= buildPluginRouting(cwd));
-
-	function buildPluginRouting(cwd: string): PluginRouting {
-		const discovered = discoverPlugins(defaultDiscoverRoots(getAgentDir(), cwd));
-		const diagnostics: string[] = [];
-		const servers: ResolvedPluginServer[] = [];
-		for (const plugin of discovered.enabledPlugins) {
-			const { lspConfig } = pluginResources(plugin);
-			const manifestServers = readManifestLspServers(plugin.path);
-			if (!lspConfig && manifestServers === undefined) continue;
-			const resolved = resolvePluginServers(
-				{ name: plugin.name, path: plugin.path, dataRoot: plugin.dataRoot },
-				lspConfig,
-				manifestServers,
-				process.env,
-			);
-			servers.push(...resolved.servers);
-			diagnostics.push(...resolved.diagnostics);
-		}
-		const routed = resolveExtensionRouting(servers);
-		return { byExtension: routed.byExtension, collisions: routed.collisions, diagnostics };
-	}
+	let routing: ReturnType<typeof loadPluginRouting> | undefined;
+	const pluginRouting = (cwd: string) =>
+		(routing ??= loadPluginRouting(discoverPlugins(defaultDiscoverRoots(getAgentDir(), cwd)).enabledPlugins, process.env));
+	pi.events.on(LSP_ROUTES_CHANNEL, (reply) => {
+		if (routing) (reply as (routes: PluginRoutes) => void)(routing.byExtension);
+	});
 
 	/** The target for a file a profile-declared server serves: rooted at the nearest marker, else the session's directory. */
 	const productTarget = (server: ResolvedLanguageServer, path: string, cwd: string): ResolvedTarget => {
-		const root = server.rootMarkers.length > 0 ? findProjectRoot(path, server.rootMarkers, cwd) : cwd;
+		const root = rootForRoute({ kind: "profile", server }, path, cwd);
 		return {
 			key: `profile:${server.name}:${root}`,
 			root,
@@ -138,11 +111,13 @@ function lspExtension(pi: ExtensionAPI) {
 	};
 
 	const resolveTarget = (path: string, cwd: string): ResolvedTarget | undefined => {
-		const pluginServer = pluginRouting(cwd).byExtension.get(extname(path).toLowerCase());
-		if (pluginServer) {
+		const match = routeForExtension(extname(path).toLowerCase(), pluginRouting(cwd).byExtension, activeProfile().languageServers);
+		if (!match) return undefined;
+		if (match.kind === "plugin") {
+			const pluginServer = match.server;
 			return {
 				key: pluginServer.key,
-				root: pluginServer.workspaceFolder ?? cwd,
+				root: rootForRoute(match, path, cwd),
 				languageId: pluginLanguageId(pluginServer, path),
 				command: pluginServer.command,
 				args: pluginServer.args,
@@ -155,17 +130,12 @@ function lspExtension(pi: ExtensionAPI) {
 				plugin: pluginServer,
 			};
 		}
-		// The profile's own servers come before the base's table: a product that
-		// declares one for an extension means it (an installed plugin still wins,
-		// above, as the user's explicit choice).
-		const extension = extname(path).toLowerCase();
-		const productServer = activeProfile().languageServers.find((server) => server.languageByExtension[extension] !== undefined);
-		if (productServer) return productTarget(productServer, path, cwd);
-		const match = serverForPath(path);
-		if (!match) return undefined;
-		const root = findProjectRoot(path, match.config.rootMarkers, cwd);
+		if (match.kind === "profile") return productTarget(match.server, path, cwd);
+		const root = rootForRoute(match, path, cwd);
+		const builtinServerId = match.config.sharedId ?? match.languageId;
 		return {
-			key: `${match.languageId}:${root}`,
+			key: `${builtinServerId}:${root}`,
+			builtinServerId,
 			root,
 			languageId: match.languageId,
 			command: match.config.command,
@@ -185,15 +155,18 @@ function lspExtension(pi: ExtensionAPI) {
 	 * second server whose predecessor shutdown can no longer reach.
 	 */
 	const startOnce = singleFlight<LspClient | undefined>();
-	const clientFor = (target: ResolvedTarget, ctx: ExtensionContext): Promise<LspClient | undefined> => {
+	const clientFor = (target: ResolvedTarget, ctx: ExtensionContext, retryTypeScriptInstall = false): Promise<LspClient | undefined> => {
 		const running = clients.get(target.key);
 		if (running?.isRunning) return Promise.resolve(running);
+		// An explicit check may follow the install advice. Edits keep the cached failure.
+		const kind = startFailures.get(target.key)?.kind;
+		const retry = retryTypeScriptInstall && (kind === "noTypescript" || kind === "noTsserver");
+		if (kind && !retry) return Promise.resolve(undefined);
 		return startOnce(target.key, () => startClient(target, ctx));
 	};
 
 	const startClient = async (target: ResolvedTarget, ctx: ExtensionContext): Promise<LspClient | undefined> => {
 		const { key } = target;
-		if (startFailures.has(key)) return undefined;
 
 		const existing = clients.get(key);
 		if (existing?.isRunning) return existing;
@@ -229,6 +202,7 @@ function lspExtension(pi: ExtensionAPI) {
 				startFailures.set(key, problem);
 				return undefined;
 			}
+			startFailures.delete(key);
 		}
 
 		if (target.plugin) mkdirSync(target.plugin.dataDir, { recursive: true });
@@ -268,9 +242,7 @@ function lspExtension(pi: ExtensionAPI) {
 			: undefined;
 		if (await trustGate.allowed(target.root, confirm, ctx.signal)) return true;
 		if (ctx.signal?.aborted) return false;
-		if (!startFailures.has(target.key)) {
-			startFailures.set(target.key, { kind: "notTrusted", command: target.command });
-		}
+		startFailures.set(target.key, { kind: "notTrusted", command: target.command });
 		return false;
 	};
 
@@ -318,14 +290,11 @@ function lspExtension(pi: ExtensionAPI) {
 	// a scan (used after clear-on-edit, where cached diagnostics become
 	// deliverable again without a new publish).
 	let lastPublishTally = 0;
-	const forceDeltaScan = () => {
-		lastPublishTally = -1;
-	};
-	/** Open files re-sent from disk, or closed because they are gone, count as edited: their delivered-sets reset, as after `edit`. */
+	/** Edited files and documents re-sent or closed during refresh can surface diagnostics again. */
 	const markChanged = (uris: readonly string[]) => {
 		if (uris.length === 0) return;
 		for (const uri of uris) tracker.clear(uri);
-		forceDeltaScan();
+		lastPublishTally = -1;
 	};
 
 	/** Format the pending delta and commit it as delivered; undefined when clean. */
@@ -373,9 +342,10 @@ function lspExtension(pi: ExtensionAPI) {
 					await withKeepAlive(async () => {
 						const client = await clientFor(target, ctx);
 						if (client) {
-							tracker.clear(pathToUri(path));
-							forceDeltaScan();
-							await client.getDiagnostics(path, target.languageId);
+							const refreshed = target.builtinServerId === "typescript" ? client.refreshOpenFiles(path) : [];
+							markChanged([pathToUri(path), ...refreshed]);
+							// Diagnostics after an edit are best effort. The file may already be gone.
+							await client.getDiagnostics(path, target.languageId).catch(() => {});
 						} else {
 							reportFailureOnce(target, (message) => {
 								if (ctx.hasUI) ctx.ui.notify(message, "warning");
@@ -419,12 +389,17 @@ function lspExtension(pi: ExtensionAPI) {
 			// One keep-alive spans both awaits (same pattern as the tool_result hook).
 			const fetched = target
 				? await withKeepAlive(async () => {
-						const client = await clientFor(target, ctx);
+						const client = await clientFor(target, ctx, target.builtinServerId === "typescript");
 						if (!client) return undefined;
 						// Other open files may have changed on disk since they were
 						// sent, and the answer for this one can depend on them.
 						markChanged(client.refreshOpenFiles(path));
-						return { all: await client.getDiagnostics(path, target.languageId) };
+						try {
+							return { all: await client.getDiagnostics(path, target.languageId) };
+						} catch (error) {
+							if (error instanceof Error) error.message = lspResultText.diagnostics.readError(error as NodeJS.ErrnoException);
+							throw error;
+						}
 					})
 				: undefined;
 			if (ctx.signal?.aborted) {

@@ -5,7 +5,7 @@
  * under `noExtensions`. Broadly Claude Code's model: a child gets project
  * context, file freshness and a working toolset (search, skills, web, notebook),
  * but NOT the frontier chrome (banner, spinner, recap) or the orchestration
- * extensions. Nested spawning is an injected tool instead (agents/subagents/index.ts).
+ * extensions. Nested spawning is an injected tool instead (agents/subagents/nested-agent-tool.ts).
  *
  * `lsp` is deliberately NOT here (matching Claude Code, findings §17.3): a child
  * session is torn down with the raw `AgentSession.dispose()`, which never fires
@@ -78,7 +78,7 @@ export function childExtensionPaths(): string[] {
 /** The features a child session loads an entry of. */
 const CHILD_FEATURES = new Set(CHILD_EXTENSIONS.map(featureOfEntry));
 
-/** The tools the subagent runtime hands a child itself: the nested Agent, and SendMessage to its caller (agents/subagents/index.ts). */
+/** The tools the subagent runtime hands a child itself: the nested Agent, and SendMessage to its caller (agents/subagents/nested-agent-tool.ts, send-to-main-tool.ts). */
 const HANDED_TO_CHILDREN: ReadonlySet<string> = new Set(["Agent", "SendMessage"]);
 
 const childView = memoOn((profile: ResolvedProfile): { live: LiveTools; features: LiveFeatures; text: ProfileText } => {
@@ -97,12 +97,15 @@ const childView = memoOn((profile: ResolvedProfile): { live: LiveTools; features
 const CHILD_PROBE_CHANNEL = brandedId("child-session-probe");
 
 /**
- * Make `bus` a child session's: it answers the probe. The loader of every
- * in-process child session passes such a bus (lib/agents/agent-loader.ts).
+ * The loader marks each child session's bus so it can answer the probe.
+ * A named built-in also reports its identity. Forks, workflows and custom
+ * definitions only report that this is a child session.
  */
-export function markChildBus<B extends { on(channel: string, handler: (data: unknown) => void): unknown }>(bus: B): B {
+export function markChildBus<B extends { on(channel: string, handler: (data: unknown) => void): unknown }>(bus: B, agent?: string): B {
 	bus.on(CHILD_PROBE_CHANNEL, (data) => {
-		(data as { child: boolean }).child = true;
+		const probe = data as { child: boolean; agent?: string };
+		probe.child = true;
+		probe.agent = agent;
 	});
 	return bus;
 }
@@ -118,6 +121,8 @@ export function markChildBus<B extends { on(channel: string, handler: (data: unk
  */
 export interface SessionView {
 	child: boolean;
+	/** Present for a named built-in child. A user-defined `web-fetch` keeps its ordinary file identity. */
+	agent?: string;
 	live: LiveTools;
 	/** The features that run in this session: the profile's, or for a child those it loads an entry of. */
 	features: LiveFeatures;
@@ -126,11 +131,11 @@ export interface SessionView {
 }
 
 export function sessionView(pi: { events: { emit(channel: string, data: unknown): void } }): SessionView {
-	const probe = { child: false };
+	const probe: { child: boolean; agent?: string } = { child: false };
 	pi.events.emit(CHILD_PROBE_CHANNEL, probe);
 	if (!probe.child) return { child: false, live: activeProfile().live, features: activeProfile().features, text: requireText };
 	const view = childView(activeProfile());
-	return { child: true, live: view.live, features: view.features, text: (group) => view.text[group] ?? requireText(group) };
+	return { child: true, agent: probe.agent, live: view.live, features: view.features, text: (group) => view.text[group] ?? requireText(group) };
 }
 
 /** Per profile, the main session's text for its tools less a withheld set, by the set's names. */

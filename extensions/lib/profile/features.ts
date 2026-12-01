@@ -56,6 +56,7 @@ export const FEATURES = {
 	powershell: { entries: ["tools/powershell/index.ts", "tools/powershell/child.ts"] },
 	subagents: { entries: ["agents/subagents/index.ts"] },
 	workflow: { entries: ["agents/workflow/index.ts"] },
+	peers: { entries: ["agents/peers/index.ts"] },
 	effort: { entries: ["ui/effort/index.ts"] },
 	spinner: { entries: ["ui/spinner/index.ts"] },
 	"model-default": { entries: ["ui/model-default/index.ts"] },
@@ -81,6 +82,9 @@ export const FEATURES = {
 	artifacts: { entries: ["tools/artifacts/index.ts"] },
 	web: { entries: ["tools/web/index.ts"] },
 	"web-fetch": { entries: ["tools/web-fetch/index.ts"] },
+	// A switch with no entry of its own: the subagents feature lists the agent
+	// and the web-fetch feature withdraws web_fetch for it (lib/agents/web-fetch-agent.ts).
+	"web-fetch-agent": { entries: [] },
 	lsp: { entries: ["tools/lsp/index.ts"] },
 	mcp: { entries: ["tools/mcp/index.ts"] },
 	doctor: { entries: ["commands/doctor/index.ts"] },

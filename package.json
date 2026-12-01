@@ -52,6 +52,7 @@
 			"extensions/tools/powershell/index.ts",
 			"extensions/agents/subagents/index.ts",
 			"extensions/agents/workflow/index.ts",
+			"extensions/agents/peers/index.ts",
 			"extensions/ui/effort/index.ts",
 			"extensions/ui/spinner/index.ts",
 			"extensions/ui/model-default/index.ts",
@@ -121,9 +122,9 @@
 		"yaml": "^2.9.0"
 	},
 	"devDependencies": {
-		"@earendil-works/pi-agent-core": "^1.6.1",
-		"@earendil-works/pi-ai": "^1.6.1",
-		"@earendil-works/pi-coding-agent": "^1.6.1",
+		"@earendil-works/pi-agent-core": "^1.7.0",
+		"@earendil-works/pi-ai": "^1.7.0",
+		"@earendil-works/pi-coding-agent": "^1.7.0",
 		"@types/node": "^26.1.2",
 		"@types/turndown": "^5.0.6",
 		"typebox": "^1.3.7",

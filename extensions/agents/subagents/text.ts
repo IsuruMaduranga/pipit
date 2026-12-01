@@ -59,6 +59,8 @@ export interface SubagentsText {
 	 * install and the user's setup (repository-supplied names filtered).
 	 */
 	guideAgent?: { name: string; description: string; tools: readonly string[]; systemPrompt(input: GuideInput): string };
+	/** Opt into the bundled reader or supply the original inline definition. Omission keeps direct web_fetch. */
+	webFetchAgent?: { file: "web-fetch.md"; describe?(description: string): string } | { description: string; systemPrompt: string };
 }
 
 /** The group's results, refusals and notes, which the base words (`subagentToMainResultText`). */

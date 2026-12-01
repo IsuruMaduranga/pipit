@@ -26,13 +26,16 @@ import { checkDependencies } from "../../extensions/commands/doctor/dependencies
 import { applySandboxPanelKey, applySandboxPick, openSandboxPanel, renderSandboxPanel, sandboxModeOf, sandboxPickOutcome } from "../../extensions/safety/sandbox/panel.ts";
 import { GATE_PROMPT_REQUEST_CHANNEL, type GatePromptRequest, requestGatePrompt } from "../../extensions/lib/consent/gate-prompt.ts";
 import { createHostGate, type HostAnswer } from "../../extensions/safety/sandbox/hosts.ts";
+import { WORKTREE_CHANNEL } from "../../extensions/lib/agents/worktree-channel.ts";
+import sandboxExtension from "../../extensions/safety/sandbox/index.ts";
 import { sandboxSectionText, sandboxStatusLines } from "../../extensions/safety/sandbox/section.ts";
 import { renderTranscript, toolCallEntry } from "../../extensions/safety/permissions/auto-mode/transcript.ts";
 import { createFakeCtx, createFakePi } from "./helpers/fake-pi.ts";
+import { useShippedProfileWithAllTools } from "./helpers/profile.ts";
 import backgroundExtension from "../../extensions/tools/background/index.ts";
 import { backgroundWords } from "../../extensions/tools/background/text.ts";
 import { requireText } from "../../extensions/lib/profile/profile.ts";
-import { DEFAULT_COALESCE_MS, escapeTaskText } from "../../extensions/lib/notify/notifications.ts";
+import { escapeTaskText } from "../../extensions/lib/notify/notifications.ts";
 
 const ON: SandboxSettings = { ...SANDBOX_OFF, enabled: true };
 /** The user also turned auto-allow on. */
@@ -930,6 +933,7 @@ describe.skipIf(!supported)("the shell tool under a sandbox", () => {
 });
 
 describe.skipIf(process.platform === "win32")("a monitor under the sandbox", () => {
+	useShippedProfileWithAllTools();
 	const DENIED = "<sandbox_violations>\ndeny network-outbound example.com:443\n</sandbox_violations>";
 	/** The fake sandbox, except that a wrapped command runs as written, so the monitor's command really runs. */
 	function passThrough(violations: string) {
@@ -958,14 +962,15 @@ describe.skipIf(process.platform === "win32")("a monitor under the sandbox", () 
 		expect(sandbox.open.count).toBe(0);
 	});
 
-	it("carries what the sandbox denied on a detached monitor's completion notification", async () => {
+	it("delivers sandbox diagnostics even after a caller reads the monitor output", async () => {
 		const sandbox = passThrough(`\n${DENIED}`);
 		setSandboxForTest(ON, sandbox);
 		const { fake, monitor } = mountMonitor();
-		await monitor.execute("c1", { command: "echo ev1", description: "d" }, undefined, undefined, createFakeCtx({ hasUI: true, mode: "tui" }));
+		const ctx = createFakeCtx({ hasUI: true, mode: "tui" });
+		const start = await monitor.execute("c1", { command: "echo ev1", description: "d" }, undefined, undefined, ctx) as { details: { taskId: string } };
+		await fake.tools.get("task_output")!.execute("c2", { task_id: start.details.taskId, block: true, timeout: 5000 }, undefined, undefined, ctx);
 		const ended = () => fake.sentMessages.find((m) => ((m.message.content as Array<{ text?: string }>)[0]?.text ?? "").includes("<status>completed</status>"));
-		for (let waited = 0; !ended() && waited < 5000; waited += 50) await new Promise((resolve) => setTimeout(resolve, 50));
-		await new Promise((resolve) => setTimeout(resolve, DEFAULT_COALESCE_MS + 50));
+		await vi.waitFor(() => expect(ended()).toBeDefined(), { timeout: 3000 });
 		const text = (ended()!.message.content as Array<{ text: string }>)[0].text;
 		// The end's recent tail, then the block, inside the completion's <event>.
 		expect(text.slice(text.indexOf("<status>completed</status>"))).toContain(`ev1\n${escapeTaskText(DENIED)}</event>`);
@@ -1094,7 +1099,7 @@ describe("the classifier's view and a user's approval of a call under the sandbo
 });
 
 describe("a host the settings do not list", () => {
-	function gate(mode: string, answers: HostAnswer[] = []) {
+	function gate(mode: string, answers: (HostAnswer | Promise<HostAnswer>)[] = []) {
 		const asked: string[] = [];
 		const hosts = createHostGate({
 			mode: () => mode,
@@ -1125,6 +1130,20 @@ describe("a host the settings do not list", () => {
 		expect(await hosts.ask({ host: "a.example" })).toBe(false);
 		expect(asked).toEqual(["a.example", "b.example", "c.example", "a.example"]);
 		expect(hosts.sessionHosts()).toEqual(["c.example"]);
+	});
+
+	it("asks again when the previous run ends while its host prompt is open", async () => {
+		let answer!: (choice: HostAnswer) => void;
+		const pending = new Promise<HostAnswer>((resolve) => { answer = resolve; });
+		const { hosts, asked } = gate("default", [pending, "no"]);
+		const host = { host: "a.example" };
+		const first = hosts.ask(host);
+		await vi.waitFor(() => expect(asked).toEqual([host.host]));
+		hosts.endRun();
+		const next = hosts.ask(host);
+		answer("no");
+		expect(await Promise.all([first, next])).toEqual([false, false]);
+		expect(asked).toEqual([host.host, host.host]);
 	});
 
 	it("refuses when there is no one to ask, and asks again next time", async () => {
@@ -1174,6 +1193,21 @@ describe("a prompt raised outside the permission gate", () => {
 describe("the sandbox section and /sandbox", () => {
 	const facts = { settings: ON, platform: "darwin" as const, unavailable: undefined, cwd: "/work" };
 
+	it.skipIf(!supported)("shows the entered worktree's rules in /sandbox until the session leaves it", async () => {
+		setSandboxForTest(ON, fakeSandbox(ON));
+		const fake = createFakePi();
+		sandboxExtension(fake.pi as never);
+		const notify = vi.fn();
+		const ctx = createFakeCtx({ cwd: "/work", mode: "rpc", hasUI: true, ui: { notify } });
+		const command = fake.commands.get("sandbox")!;
+		fake.events.emit(WORKTREE_CHANNEL, { path: "/feature" });
+		await command.handler("", ctx);
+		expect(notify).toHaveBeenLastCalledWith(expect.stringContaining("Writable: /feature, /tmp/session"), "info");
+		fake.events.emit(WORKTREE_CHANNEL, null);
+		await command.handler("", ctx);
+		expect(notify).toHaveBeenLastCalledWith(expect.stringContaining("Writable: /work, /tmp/session"), "info");
+	});
+
 	it("prints the session's rules for the command's directory", () => {
 		const section = sandboxSectionText(text, { ...facts, active: fakeSandbox(ON) });
 		expect(section).toBe(
@@ -1187,6 +1221,14 @@ describe("the sandbox section and /sandbox", () => {
 
 	it("says so when the sandbox could not start", () => {
 		expect(sandboxSectionText(text, { ...facts, settings: { ...ON, failIfUnavailable: true }, active: undefined, unavailable: "no bwrap" })).toBe('unavailable {"reason":"no bwrap","required":true}');
+	});
+
+	it("reports command refusal on an unsupported platform when the sandbox is required", () => {
+		const status = (enabled: boolean, failIfUnavailable: boolean) =>
+			sandboxStatusLines({ ...facts, platform: undefined, active: undefined, settings: { ...ON, enabled, failIfUnavailable } }).join("\n");
+		expect(status(true, true)).toContain("Shell commands are refused (sandbox.failIfUnavailable).");
+		expect(status(true, false)).toContain("commands run unsandboxed");
+		expect(status(false, true)).toContain("commands run unsandboxed");
 	});
 
 	it("tells the user the state in each case", () => {

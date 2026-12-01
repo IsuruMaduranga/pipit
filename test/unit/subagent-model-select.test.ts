@@ -5,16 +5,18 @@ import { pinCatalog } from "./catalog-fixture.ts";
 import { tempHome } from "./helpers/temp-home.ts";
 import {
 	applicableSubagentDefault,
+	configuredSubagentDefault,
 	loadSubagentDefault,
 	persistSubagentModel,
 	type SubagentDefault,
 } from "../../extensions/lib/models/subagent-default.ts";
-import { crossesProvider, supportsImageInput } from "../../extensions/lib/models/model-policy.ts";
+import { crossesProvider, findConfigured, supportsImageInput } from "../../extensions/lib/models/model-policy.ts";
 import {
 	expensiveModelGate,
 	resolveSubagentModel,
 	subagentModelMenu,
 	subagentModelNotes,
+	refusedChoiceMenu,
 	refusedModelNote,
 	subagentModelsReminder,
 	subagentStatusModel,
@@ -91,6 +93,13 @@ beforeEach(() =>
 );
 
 describe("resolveSubagentModel: aliases", () => {
+	it("resolves a subagent family alias while a classifier choice uses the model ID", () => {
+		const [sessionModel, sonnet] = anthropic;
+		expect(resolveSubagentModel({ requested: "sonnet", available: anthropic, sessionModel }).model).toBe(sonnet);
+		expect(findConfigured(anthropic, "sonnet")).toBeUndefined();
+		expect(findConfigured(anthropic, "anthropic/claude-sonnet-5-5")).toBe(sonnet);
+	});
+
 	it("prefers the undated id over a -MMDD snapshot when an alias matches both", () => {
 		// Reverse-lexicographic order alone would pick the "-0731" snapshot; the undated alias must win.
 		const catalog = [
@@ -100,6 +109,20 @@ describe("resolveSubagentModel: aliases", () => {
 		];
 		const resolution = resolveSubagentModel({ requested: "haiku", sessionModel: catalog[0], available: catalog });
 		expect(resolution.model?.id).toBe("anthropic/claude-haiku-4.5");
+	});
+
+	it.each([
+		["opus", "5.5", "5"],
+		["fable", "5.2", "5.1"],
+	])("prefers the ordinary %s endpoint in the same generation", (alias, current, previous) => {
+		const endpoint = (version: string) => model("vercel-ai-gateway", `anthropic/claude-${alias}-${version}`);
+		const ordinary = endpoint(current);
+		const fast = endpoint(`${current}-fast`);
+		const sessionModel = endpoint(previous);
+		const available = [fast, sessionModel, ordinary];
+		expect(resolveSubagentModel({ requested: `vercel-ai-gateway/${fast.id}`, sessionModel, available }).model).toBe(fast);
+		expect(resolveSubagentModel({ requested: alias, sessionModel, available: [sessionModel, fast] }).model).toBe(fast);
+		expect(resolveSubagentModel({ requested: alias, sessionModel, available }).model).toBe(ordinary);
 	});
 
 	it("resolves Claude Code aliases within the session's provider, preferring undated ids", () => {
@@ -859,6 +882,22 @@ describe("applicableSubagentDefault", () => {
 	});
 });
 
+describe("configuredSubagentDefault", () => {
+	it("loads from the user's home and filters for the session model", () => {
+		const { home } = tempHome("cc-subagent-configured-");
+		writeProductSettings(home, { subagentModel: "openai/gpt-5-mini" });
+		const expected = { spec: "openai/gpt-5-mini", source: "subagentModel setting", setForContainment: undefined };
+		expect(configuredSubagentDefault(openai[0])).toEqual(expected);
+		expect(configuredSubagentDefault(undefined)).toEqual(expected);
+		expect(configuredSubagentDefault(anthropic[0])).toEqual(loadSubagentDefault(home));
+	});
+
+	it("is undefined when nothing is configured", () => {
+		tempHome("cc-subagent-configured-");
+		expect(configuredSubagentDefault(openai[0])).toBeUndefined();
+	});
+});
+
 describe("subagentStatusModel", () => {
 	const setting = { source: "subagentModel setting" } as const;
 	const envVar = { source: "env", envVar: "CLAUDE_CODE_SUBAGENT_MODEL", borrowed: true } as const;
@@ -1133,5 +1172,24 @@ describe("refusedModelNote", () => {
 			words().refused({ model: "openai/gpt-5-chat-latest", newDefault: "openai/gpt-5.2" }),
 		);
 		expect(refusedModelNote("openai/gpt-5-chat-latest", undefined)).toBe(words().refused({ model: "openai/gpt-5-chat-latest" }));
+	});
+});
+
+describe("refusedChoiceMenu", () => {
+	it("is the menu around the default a run gets without the refused choice", () => {
+		const cases: Array<{ configuredDefault: SubagentDefault | undefined; sessionModel: any }> = [
+			{ configuredDefault: undefined, sessionModel: anthropic[0] },
+			{ configuredDefault: setting("anthropic/claude-haiku-4-5"), sessionModel: anthropic[0] },
+			{ configuredDefault: undefined, sessionModel: { ...openai[0], input: ["text", "image"] } },
+			{ configuredDefault: undefined, sessionModel: undefined },
+		];
+		for (const { configuredDefault, sessionModel } of cases) {
+			const available = [...anthropic, ...openai];
+			const requireImageInput = supportsImageInput(sessionModel);
+			const fallback = resolveSubagentModel({ configuredDefault, sessionModel, available, requireImageInput });
+			expect(refusedChoiceMenu({ configuredDefault, sessionModel, available })).toBe(
+				subagentModelsReminder({ available, sessionModel, defaultModel: fallback.model, defaultSource: fallback.source, requireImageInput }),
+			);
+		}
 	});
 });

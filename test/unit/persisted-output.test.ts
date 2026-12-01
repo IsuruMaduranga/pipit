@@ -32,7 +32,7 @@ describe("persistIfLarge", () => {
 
 		const file = join(dir, "tool-results", "toolu_01AbC.txt");
 		expect(readFileSync(file, "utf-8")).toBe(text);
-		expect(out).toBe(block(words.persisted({ size: "50.0KB", file }), "x".repeat(2048)));
+		expect(out).toBe(block(words.persisted({ size: "50KB", file }), "x".repeat(2048)));
 		// The whole point: the block is a fraction of the original.
 		expect(out.length).toBeLessThan(3000);
 	});
@@ -55,14 +55,29 @@ describe("persistIfLarge", () => {
 		}
 		expect(saveError).not.toBe("");
 		const out = persistIfLarge(text, { dir, id: "id" });
-		expect(out).toBe(block(words.persisted({ size: "50.0KB", file: join(dir, "tool-results", "id.txt"), saveError }), "z".repeat(2048)));
+		expect(out).toBe(block(words.persisted({ size: "50KB", file: join(dir, "tool-results", "id.txt"), saveError }), "z".repeat(2048)));
 		expect(out.length).toBeLessThan(3000);
 	});
 
 	it("respects custom limits", () => {
 		const text = "abcdefghij";
 		const out = persistIfLarge(text, { dir, id: "small", maxBytes: 5, previewBytes: 3 });
-		expect(out).toBe(block(words.persisted({ size: "0.0KB", file: join(dir, "tool-results", "small.txt") }), "abc", 0));
+		expect(out).toBe(block(words.persisted({ size: "10 bytes", file: join(dir, "tool-results", "small.txt") }), "abc", 0));
 		expect(readFileSync(join(dir, "tool-results", "small.txt"), "utf-8")).toBe(text);
+	});
+
+	it.each([[2, "é"], [5, "é"], [6, "é😀"]] as const)("fits whole UTF-8 characters in a %i-byte preview", (previewBytes, preview) => {
+		const text = "é😀xyz";
+		const file = join(dir, "tool-results", "unicode.txt");
+		const out = persistIfLarge(text, { dir, id: "unicode", maxBytes: 5, previewBytes });
+		expect(out).toBe(block(words.persisted({ size: "9 bytes", file }), preview, 0));
+		expect(readFileSync(file, "utf8")).toBe(text);
+	});
+
+	it.each([-1, NaN])("still saves the full result with an invalid preview budget of %s", (previewBytes) => {
+		const file = join(dir, "tool-results", "invalid.txt");
+		const out = persistIfLarge("result", { dir, id: "invalid", maxBytes: 1, previewBytes });
+		expect(out).toBe(block(words.persisted({ size: "6 bytes", file }), "", 0));
+		expect(readFileSync(file, "utf8")).toBe("result");
 	});
 });

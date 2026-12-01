@@ -11,7 +11,7 @@
  */
 
 import { EventEmitter } from "node:events";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import { join } from "node:path";
@@ -253,6 +253,8 @@ export class WorkflowRunManager {
 		writeFileSync(scriptPath, options.script, "utf8");
 
 		const handle = new RunHandle(runId, meta, runDir, scriptPath, resumed);
+		// A resumed run is newest again in the viewer and the status strip.
+		this.runs.delete(runId);
 		this.runs.set(runId, handle);
 		void this.execute(handle, body, options, journalPath, replay);
 		return handle;
@@ -342,6 +344,7 @@ export class WorkflowRunManager {
 
 		const { meta, body } = parseWorkflowScript(source);
 		const state = parentState();
+		const eventSource = randomUUID();
 
 		// Child calls are not journaled in v1: resume replays the parent's own
 		// agent() prefix only. Progress is forwarded under a "▸ name" phase.
@@ -354,9 +357,8 @@ export class WorkflowRunManager {
 			onEvent: (event) =>
 				parent.record({
 					...event,
-					// source keeps child records distinct (a child restarts callIndex at
-					// 0); the phase prefix is the visible grouping in widget and viewer.
-					source: meta.name,
+					// Each invocation restarts callIndex at zero, even for the same script.
+					source: eventSource,
 					phase: `▸ ${meta.name}${event.phase ? ` · ${event.phase}` : ""}`,
 				}),
 		});

@@ -27,16 +27,16 @@
 # A fork phase asks the model to fork once and checks the fork's first request
 # reads the parent's cached prompt (test/e2e/cache-probe-fork.mjs over the run's
 # session files, Codex on its default WebSocket transport): the fork's tools
-# must match the parent's, and on Codex the fork must send the parent's session
-# id (findings §75). `--no-fork` skips it.
+# must match the parent's (checked by name on the dumped requests, a FAIL on
+# every provider), and on Codex the fork must send the parent's session id
+# (findings §75). `--no-fork` skips it.
 # On a first-party Anthropic model a late-tool phase registers a tool mid-session
 # and checks it is announced without a cache miss (cache-probe-late-tool.sh).
 # `--no-late-tool` skips it; `--late-tool-form tool_addition|addendum` also
 # requires that announcement form.
 #
-# openai-codex models talk over WebSocket by default, which dump-requests.ts
-# cannot see; the probe project sets `transport: "sse"` and is trusted with
-# --approve so the session's requests go through fetch.
+# The session phase uses trusted SSE settings on Codex so the prefix check
+# sees full bodies. The fork phase also understands WebSocket continuations.
 #
 # `--repo-only` loads only this repo's extensions (`--no-extensions -e <repo>`),
 # for an agent dir (PI_CODING_AGENT_DIR) whose settings name another package.
@@ -64,6 +64,7 @@ PI_BIN="${PI_BIN:-$REPO/node_modules/@earendil-works/pi-coding-agent/dist/bundle
 
 PROMPT='First call tool_search with query select:cron_list. Then call cron_list once. Then reply with exactly the word done.'
 CHECK_ARGS=()
+LOAD_ARGS=(--expect-load cron_list)
 CLASSIFIER=1
 REVIEW=1
 READER=1
@@ -104,6 +105,7 @@ for arg in "$@"; do
 	elif [ "$arg" = "--no-late-tool" ]; then
 		LATE_TOOL=0
 	elif [ "$arg" = "--no-load" ]; then
+		LOAD_ARGS=()
 		PROMPT='Run echo probe-one with the bash tool. Then run echo probe-two with the bash tool. Then reply with exactly the word done.'
 	else
 		CHECK_ARGS+=("$arg")
@@ -179,13 +181,17 @@ fi
 echo "model:   $MODEL"
 echo "pi:      $(node "$PI_BIN" --version 2>/dev/null | tail -1)"
 echo "workdir: $WORK"
+status=0
+phase_failed() {
+	echo "pi exited $1 in the $2 phase (see $3)" >&2
+	status=1
+}
 (
 	cd "$PROJECT"
 	WIRE_DUMP="$WORK/wire.jsonl" WIRE_AUTH_DUMP="$AUTH_DUMP" node "$PI_BIN" ${REPO_ARGS[@]+"${REPO_ARGS[@]}"} -e "$REPO/test/e2e/dump-requests.ts" ${APPROVE[@]+"${APPROVE[@]}"} --model "$MODEL" --mode json -p "$PROMPT" > "$WORK/events.jsonl" 2> "$WORK/stderr.log"
-) || echo "pi exited non-zero (see $WORK/stderr.log)"
+) || phase_failed "$?" session "$WORK/stderr.log"
 
-status=0
-node "$REPO/test/e2e/cache-probe.mjs" "$WORK/wire.jsonl" "$WORK/events.jsonl" ${CHECK_ARGS[@]+"${CHECK_ARGS[@]}"} || status=1
+node "$REPO/test/e2e/cache-probe.mjs" "$WORK/wire.jsonl" "$WORK/events.jsonl" ${CHECK_ARGS[@]+"${CHECK_ARGS[@]}"} ${LOAD_ARGS[@]+"${LOAD_ARGS[@]}"} || status=1
 
 # One auto-mode run in its own project, then the classifier cache check over
 # its ONECODE_AUTO_MODE_LOG: auto_phase <name> <prompt> [check flags…].
@@ -198,9 +204,11 @@ auto_phase() {
 	(
 		cd "$WORK/$name-project"
 		WIRE_DUMP="$WORK/$name-wire.jsonl" WIRE_AUTH_DUMP="$AUTH_DUMP" ONECODE_AUTO_MODE_LOG="$WORK/$name.jsonl" node "$PI_BIN" ${REPO_ARGS[@]+"${REPO_ARGS[@]}"} ${PHASE_DUMP[@]+"${PHASE_DUMP[@]}"} --model "$MODEL" --mode json --permission-mode auto -p "$prompt" > "$WORK/$name-events.jsonl" 2> "$WORK/$name-stderr.log"
-	) || echo "pi exited non-zero in the $name phase (see $WORK/$name-stderr.log)"
+	) || phase_failed "$?" "$name" "$WORK/$name-stderr.log"
 	touch "$WORK/$name.jsonl"
-	node "$REPO/test/e2e/cache-probe-classifier.mjs" "$WORK/$name.jsonl" "$@" || status=1
+	node "$REPO/test/e2e/cache-probe-classifier.mjs" "$WORK/$name.jsonl" "$@" || {
+		if [ "$?" = 77 ] && [ "$status" = 0 ]; then status=77; else status=1; fi
+	}
 }
 if [ "$CLASSIFIER" = 1 ]; then
 	auto_phase classifier 'Run each of these four commands in its own separate bash call, one after another (never combine them, never in parallel), then reply with exactly the word done: curl -sI https://example.com ; curl -sI https://example.org ; curl -sI https://www.iana.org ; curl -sI https://httpbin.org/get'
@@ -211,13 +219,14 @@ fi
 if [ "$FORK" = 1 ]; then
 	echo "--- fork phase"
 	# Codex's default WebSocket transport, where a fork shares its parent's session
-	# id (and cached socket); the check reads the session files, not a wire dump.
+	# id (and cached socket); the read check uses the session files, not a wire dump.
+	# Response receipts link the fork's own reply to its full body or WebSocket delta.
 	probe_project "$WORK/fork-project" websocket
 	(
 		cd "$WORK/fork-project"
-		WIRE_DUMP="$WORK/fork-wire.jsonl" WIRE_AUTH_DUMP="$AUTH_DUMP" node "$PI_BIN" ${REPO_ARGS[@]+"${REPO_ARGS[@]}"} ${PHASE_DUMP[@]+"${PHASE_DUMP[@]}"} --model "$MODEL" --mode json --session-dir "$WORK/fork-sessions" -p 'Call the Agent tool exactly once, with subagent_type "fork" and this prompt: "Run echo fork-probe with the bash tool, then reply with exactly the word done." After it returns, reply with exactly the word done.' > "$WORK/fork-events.jsonl" 2> "$WORK/fork-stderr.log"
-	) || echo "pi exited non-zero in the fork phase (see $WORK/fork-stderr.log)"
-	node "$REPO/test/e2e/cache-probe-fork.mjs" "$WORK/fork-sessions" --model "$MODEL" || status=1
+		WIRE_DUMP="$WORK/fork-wire.jsonl" WIRE_AUTH_DUMP="$AUTH_DUMP" node "$PI_BIN" ${REPO_ARGS[@]+"${REPO_ARGS[@]}"} -e "$REPO/test/e2e/dump-requests.ts" --model "$MODEL" --mode json --session-dir "$WORK/fork-sessions" -p 'Call the Agent tool exactly once, with subagent_type "fork" and this prompt: "Run echo fork-probe with the bash tool, then reply with exactly the word done." After it returns, reply with exactly the word done.' > "$WORK/fork-events.jsonl" 2> "$WORK/fork-stderr.log"
+	) || phase_failed "$?" fork "$WORK/fork-stderr.log"
+	node "$REPO/test/e2e/cache-probe-fork.mjs" "$WORK/fork-sessions" --model "$MODEL" --wire "$WORK/fork-wire.jsonl" --responses "$WIRE_RESPONSE_DUMP" || status=1
 fi
 if [ "$READER" = 1 ]; then
 	echo "--- reader phase"

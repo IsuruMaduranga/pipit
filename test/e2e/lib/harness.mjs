@@ -6,14 +6,80 @@
  * live-smoke.mjs uses killHard.
  */
 import { execFileSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { lstatSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { withCompactionKeepBackfilled } from "../../../extensions/lib/app/compaction-keep.mjs";
 import { withReplacedBuiltinsOff } from "../../../extensions/lib/app/replaced-builtins.mjs";
+import { findGitRoot } from "../../../extensions/lib/context/git.ts";
+import { ownerDirProblem, sessionScratchpadDir } from "../../../extensions/lib/core/scratchpad.ts";
 
 /** This repository's root. */
 export const repo = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
+
+/** Reserve only the fresh project's own scratch tree. An existing or replaced tree belongs to someone else. */
+export function claimGateScratch(project) {
+	const gitRoot = findGitRoot(project);
+	if (gitRoot && gitRoot !== project) return;
+	const path = dirname(dirname(sessionScratchpadDir(project, "gate")));
+	const owner = dirname(path);
+	mkdirSync(owner, { recursive: true, mode: 0o700 });
+	const stat = lstatSync(owner);
+	if (!stat.isDirectory() || (process.getuid && ownerDirProblem({
+		isDirectory: stat.isDirectory(), isSymbolicLink: stat.isSymbolicLink(), uid: stat.uid, mode: stat.mode,
+	}, process.getuid()))) return;
+	try {
+		mkdirSync(path, { mode: 0o700 });
+	} catch (error) {
+		if (error.code === "EEXIST") return;
+		throw error;
+	}
+	const original = lstatSync(path, { bigint: true });
+	const marker = join(path, `.gate-${randomUUID()}`);
+	writeFileSync(marker, "", { flag: "wx", mode: 0o600 });
+	return () => {
+		const current = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+		if (current?.isDirectory() && current.dev === original.dev && current.ino === original.ino && lstatSync(marker, { throwIfNoEntry: false })?.isFile()) {
+			rmSync(path, { recursive: true });
+		}
+	};
+}
+
+/** pi encodes a project's path under sessions/ by replacing separators and colons. */
+export function piSessionDirectoryName(project) {
+	return `--${project.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
+}
+
+/** Select a gate's named cases in declaration order. A typo must not skip a requested check. */
+export function selectCases(cases, only, nameOf) {
+	if (only === undefined) return cases;
+	const requested = new Set(only.split(","));
+	const available = cases.map(nameOf);
+	for (const name of requested) {
+		if (!available.includes(name)) {
+			console.error(`Unknown --only name ${JSON.stringify(name)}. Choose from ${available.join(", ")}.`);
+			process.exit(2);
+		}
+	}
+	return cases.filter((entry) => requested.has(nameOf(entry)));
+}
+
+/** The first differing field in two serialized JSON values, including a change in key order. */
+export function firstJsonDifference(actual, expected, path = "$") {
+	if (actual === expected) return undefined;
+	if (!actual || !expected || typeof actual !== "object" || typeof expected !== "object" || Array.isArray(actual) !== Array.isArray(expected)) {
+		return { path, expected, actual };
+	}
+	const keys = Object.keys(actual);
+	const expectedKeys = Object.keys(expected);
+	for (const key of new Set([...keys, ...expectedKeys])) {
+		const diff = firstJsonDifference(actual[key], expected[key], `${path}.${key}`);
+		if (diff) return diff;
+	}
+	const index = keys.findIndex((key, i) => key !== expectedKeys[i]);
+	return index < 0 ? undefined : { path: `${path} (key ${index + 1})`, expected: expectedKeys[index], actual: keys[index] };
+}
 
 const STEERING_PREFIXES = ["PI_", "CC_", "ONECODE_", "ONE_CODE_", "CLAUDE_", "ANTHROPIC_", "OPENAI_", "OPENROUTER_", "OPEN_ROUTER_", "BRAVE_", "TAVILY_", "EXA_"];
 
