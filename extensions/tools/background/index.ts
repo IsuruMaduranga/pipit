@@ -105,6 +105,7 @@ import type { Api, Model } from "@earendil-works/pi-ai";
 import { SKILL_BODY_CHANNEL, type SkillBodyQuery, SLASH_EXPAND_CHANNEL, type SlashExpandQuery } from "../../lib/plugins/skill-body.ts";
 import { BUNDLED_SKILLS_DIR } from "../../lib/plugins/skill-scan.ts";
 import { createWriteStream, type WriteStream } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { pendingWork, querySessionWork, SESSION_WORK_CHANNEL, sessionBackgroundTask, sessionCron, type SessionWorkQuery, waitingForText } from "../../lib/notify/session-work.ts";
@@ -222,6 +223,17 @@ function backgroundExtension(pi: ExtensionAPI) {
 	let lastCtx: ExtensionContext | undefined;
 	const cron = new CronStore();
 	const dynamicLoop = new DynamicLoop(cron);
+	// A reload keeps pi's session manager even when it re-evaluates the extension.
+	// A new process or session must never claim the old manager's scheduling records.
+	const cronSessions = processState("background:cron-sessions", () => new WeakMap<ExtensionContext["sessionManager"], string>());
+	const cronSession = (ctx: ExtensionContext): string => {
+		let id = cronSessions.get(ctx.sessionManager);
+		if (id === undefined) {
+			id = randomUUID();
+			cronSessions.set(ctx.sessionManager, id);
+		}
+		return id;
+	};
 	let sessionCwd = process.cwd();
 	// The main session's worktree while it is in one (enter_worktree), where its fires resolve.
 	let worktreeCwd: string | undefined;
@@ -500,10 +512,10 @@ function backgroundExtension(pi: ExtensionAPI) {
 			// The command's own host list ends with the monitor.
 			void finished.then(() => sandboxRun?.finish());
 
-			// `after` follows the batch's events: what the sandbox denied, on the batch that ends the monitor.
+			// The expiry and any sandbox diagnostics follow the bounded events in the final batch.
 			const flush = (force = false, after = "") => {
 				flushTimer = undefined;
-				if (batchSize(pending) === 0) return;
+				if (batchSize(pending) === 0 && !after) return;
 				if (!force && notify.holding()) {
 					// Held after an interrupt: one bounded batch accumulates (its
 					// overflow counted) instead of one held message per flush, and
@@ -514,12 +526,12 @@ function backgroundExtension(pi: ExtensionAPI) {
 				const batch = pending;
 				pending = emptyBatch();
 				// CC's mid-run monitor batch: no status, the lines in `<event>`. The
-				// batch forced out as the monitor ends belongs to its completion: the
-				// end's own recent tail and task_output's result hold those lines.
+				// final events can be withdrawn after task_output returns them.
+				// Keep an expiry notice: the output does not include it.
 				notify(
 					"task-notification",
 					taskNotification({ kind: "monitor", taskId: id, summary: monitorEventSummary(params.description), result: [formatMonitorEvents(id, batch, (more) => text.monitor.moreLines({ ...more, logPath: task.logPath })), after].filter(Boolean).join("\n") }),
-					{ taskId: id, events: batchSize(batch), ...(force ? { [TASK_COMPLETION_KEY]: true } : {}) },
+					{ taskId: id, events: batchSize(batch), ...(force && !after ? { [TASK_COMPLETION_KEY]: true } : {}) },
 				);
 			};
 
@@ -562,15 +574,14 @@ function backgroundExtension(pi: ExtensionAPI) {
 					finish();
 					// After shutdown or inside a one-shot run, report through `finished` alone.
 					if (!alive() || oneShot) return;
-					// What the sandbox denied the command rides its end, as a background shell's completion carries it.
-					const denied = sandboxRun?.withViolations("").trim() ?? "";
 					if (expired) {
 						// The expiry line rides the monitor's last batch and is no event.
 						const duration = formatDuration(0, timeoutMs).replace(/ 0[sm]$/, "");
-						pushEvent(pending, text.monitor.expired({ duration, events: eventCount, stderrPath: stderrWritten ? task.logPath : undefined }));
-						flush(true, denied);
+						const expiry = text.monitor.expired({ duration, events: eventCount, stderrPath: stderrWritten ? task.logPath : undefined });
+						flush(true, sandboxRun?.withViolations(expiry) ?? expiry);
 						return;
 					}
+					const denied = sandboxRun?.withViolations("").trim() ?? "";
 					flush(true);
 					// CC's monitor end: the recent tail rides <event> under the ended summary.
 					const ccStatus = taskStatusOf(finalStatus);
@@ -585,7 +596,8 @@ function backgroundExtension(pi: ExtensionAPI) {
 							summary: monitorEndedSummary(params.description, ccStatus, eventCount > 0, note),
 							result: [recent, denied].filter(Boolean).join("\n") || undefined,
 						}),
-						{ taskId: id, status: finalStatus, [TASK_COMPLETION_KEY]: true },
+						// task_output carries the stream and status. Keep any additional reason or diagnostics.
+						{ taskId: id, status: finalStatus, ...(!note && !denied ? { [TASK_COMPLETION_KEY]: true } : {}) },
 					);
 				};
 				if (log && !log.closed) {
@@ -973,7 +985,7 @@ function backgroundExtension(pi: ExtensionAPI) {
 			const when = scheduledText(scheduled, now);
 			return {
 				content: [{ type: "text", text: scheduling(text.wakeup.scheduled(when), ctx) }],
-				details: { ...scheduled, reason: params.reason, noop: params.noop, ...shownLine(`Next wakeup at ${when.clock} (in ${formatDuration(0, when.inSeconds * 1000)})`) },
+				details: { ...scheduled, cronSession: cronSession(ctx), reason: params.reason, noop: params.noop, ...shownLine(`Next wakeup at ${when.clock} (in ${formatDuration(0, when.inSeconds * 1000)})`) },
 			};
 		},
 	});
@@ -991,7 +1003,7 @@ function backgroundExtension(pi: ExtensionAPI) {
 			runCron();
 			return {
 				content: [{ type: "text", text: scheduling(created(result.job), ctx) }],
-				details: { jobId: result.job.id, cron: result.job.cron, recurring: result.job.recurring, nextFireAt: result.job.nextFireAt },
+				details: { jobId: result.job.id, cron: result.job.cron, recurring: result.job.recurring, nextFireAt: result.job.nextFireAt, cronSession: cronSession(ctx) },
 			};
 		},
 	});
@@ -1052,7 +1064,9 @@ function backgroundExtension(pi: ExtensionAPI) {
 	/** Arm the branch's scheduled jobs, with each wakeup's loop age and keepalive spend. */
 	const armFromBranch = (ctx: ExtensionContext) => {
 		const now = Date.now();
-		for (const job of scheduledJobsOnBranch(ctx.sessionManager.getBranch() as never)) {
+		const session = cronSessions.get(ctx.sessionManager);
+		const jobs = session === undefined ? [] : scheduledJobsOnBranch(ctx.sessionManager.getBranch(), session);
+		for (const job of jobs) {
 			if (!cron.restore(job, now) || job.source !== "wakeup") continue;
 			dynamicLoop.restoreChain(job.prompt, job.chainStartedAt ?? job.createdAt, job.fireAt ?? now, job.keepalive === true);
 		}
@@ -1083,13 +1097,13 @@ function backgroundExtension(pi: ExtensionAPI) {
 	pi.on("agent_start", () => {
 		agentBusy = true;
 	});
-	pi.on("agent_settled", () => {
+	pi.on("agent_settled", (_event, ctx) => {
 		agentBusy = false;
 		// Claude Code's keepalive: a wakeup's turn that scheduled no next one gets
 		// one fallback, recorded so a /reload re-arms it (no tool result does).
 		if (dynamicLoop.settle(Date.now()) === "armed") {
 			const armed = cron.list().find((job) => job.source === "wakeup");
-			if (armed) pi.appendEntry(WAKEUP_ARMED_ENTRY, { id: armed.id, prompt: armed.prompt, fireAt: armed.nextFireAt, startedAt: dynamicLoop.chainStart(armed.prompt) });
+			if (armed) pi.appendEntry(WAKEUP_ARMED_ENTRY, { id: armed.id, prompt: armed.prompt, fireAt: armed.nextFireAt, startedAt: dynamicLoop.chainStart(armed.prompt), cronSession: cronSession(ctx) });
 		}
 		runCron();
 	});
@@ -1128,7 +1142,8 @@ function backgroundExtension(pi: ExtensionAPI) {
 	);
 	pi.on("session_before_fork", (_event, ctx) => confirmSwitch(ctx, "Forking the session"));
 
-	pi.on("session_shutdown", (event) => {
+	pi.on("session_shutdown", (event, ctx) => {
+		if (event.reason !== "reload") cronSessions.delete(ctx.sessionManager);
 		// Fires on /clear, /new, /resume and /reload too (findings §8). Everything
 		// running dies with this instance — the replacement instance has no handle
 		// on it — and the replacement is told (see shutdownNotice); a quit

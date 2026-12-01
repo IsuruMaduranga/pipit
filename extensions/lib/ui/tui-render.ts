@@ -425,7 +425,9 @@ const PRIMARY_ARG_KEYS = [
 /** Collapse whitespace/newlines so a summary always fits on one line (control characters removed). */
 function oneLine(text: string, max = 96): string {
 	const flat = sanitizeDisplayText(text).replace(/\s+/g, " ").trim();
-	return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+	// A tool argument can be long. Measure only the prefix that could appear.
+	const head = sliceColumns(flat, max).text;
+	return head === flat ? flat : cutPlainText(`${head}…`, max);
 }
 
 /**
@@ -679,6 +681,7 @@ export interface ToolRenderSpec<TArgs = unknown, TDetails = unknown> {
 		result: { content: Array<{ type: string; text?: string }>; details?: TDetails },
 		args: TArgs | undefined,
 		isError: boolean,
+		expanded: boolean,
 	) => string | undefined;
 	/** Lines shown before the `… +N lines` trailer kicks in. Default 5. */
 	maxCollapsedLines?: number;
@@ -761,7 +764,7 @@ export function toolRenderers<TArgs = any, TDetails = any>(
 			if (shown) return linesComponent(() => elbowIndent([theme.fg(shown.color, sanitizeDisplayText(shown.text))]));
 			let text: string | undefined;
 			try {
-				text = spec.result?.(result, context.args, context.isError);
+				text = spec.result?.(result, context.args, context.isError, options.expanded);
 			} catch {
 				text = undefined;
 			}

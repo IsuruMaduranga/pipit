@@ -14,6 +14,10 @@
  *    separate kind=agent `<task-notification>` whose `<result>` only points at
  *    that message — CC's two-message split (working-docs/decisions/subagents-workflows.md).
  *
+ * A message from another session on the machine has a frame of its own,
+ * `<peer-message>`, in peer-message.ts beside this file: its sender is not an
+ * agent of this session, so it shares none of the words below.
+ *
  * Wakeups are neither: CC re-invokes the session with the scheduled prompt
  * verbatim (findings §21), so `tools/background/wakeup.ts` sends the prompt as-is.
  *
@@ -58,9 +62,11 @@ export interface AgentMessageFields {
 	/** A final report: the hand-back preamble, then `body` indented two spaces. */
 	handBack?: boolean;
 	/**
-	 * Auto mode's verdict on a hand-back (`handBackWarning`): placed above the
-	 * preamble, itself indented two spaces and joined by a single newline — CC's
-	 * SubagentHandback assembly (`warning\npreamble\nreport`). Hand-backs only.
+	 * The harness's notes above a hand-back (`notesAbove`: auto mode's verdict,
+	 * `handBackWarning`, then a note such as the web-fetch agent's saved
+	 * files): placed above the preamble, indented two spaces and joined by a
+	 * single newline — CC's SubagentHandback assembly (`warning\npreamble\nreport`).
+	 * Hand-backs only.
 	 */
 	warning?: string;
 	/** Delivered while the receiving session is mid-turn: CC's other opener plus the reply hint — for hand-backs too. */
@@ -70,6 +76,11 @@ export interface AgentMessageFields {
 /** Prepend a review flag (auto mode's hand-back verdict) to a body, when there is one. */
 export function withReview(body: string, flag: string | undefined): string {
 	return flag ? `${flag}\n\n${body}` : body;
+}
+
+/** The harness's notes that go above a report, in order (auto mode's flag, then a note such as the web-fetch agent's saved files), as one block; undefined when there are none. */
+export function notesAbove(...notes: (string | undefined)[]): string | undefined {
+	return notes.filter(Boolean).join("\n\n") || undefined;
 }
 
 /** CC's `<agent-message>` envelope: opener, the framed body, a blank line, the guard. */
@@ -875,11 +886,13 @@ export function createTaskNotifier(pi: TaskNotifierApi, options: TaskNotifierOpt
 	pi.on("agent_end", (event, ctx) => {
 		outcome.record(event.messages, ctx.signal?.aborted);
 	});
-	pi.on("agent_settled", (_event, ctx) => {
+	pi.on("agent_settled", (event, ctx) => {
 		busy = false;
 		const settled = outcome.take();
-		if (settled === "aborted" || settled === "error") interrupted = true;
-		const stillQueued = settled === "aborted" && abortKeepsQueue(ctx?.mode);
+		// Cancelling a retry after agent_end leaves the last assistant message marked as an error.
+		const aborted = event.aborted || settled === "aborted";
+		if (aborted || settled === "error") interrupted = true;
+		const stillQueued = aborted && abortKeepsQueue(ctx?.mode);
 		for (const [id, entry] of [...pending]) {
 			// pi kept it through the abort (see the header): its next run drains it.
 			// A run aborted again before it drained the queue leaves it there too.

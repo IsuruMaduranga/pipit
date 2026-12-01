@@ -19,7 +19,13 @@ jobs:
       - run: npm ci
       - run: npx tsc --noEmit
       - run: npx vitest run profile/test
-      - run: scripts/test-base.sh
+      # Two base tests read One Code's own product files (install.ps1 and
+      # docs/guide/providers-and-models.md), which this repository does not
+      # carry. Skipped here until One Code skips them when the file is absent.
+      - run: >-
+          scripts/test-base.sh
+          --exclude test/unit/windows-installer.test.ts
+          -t '^(?!.*publishes the pairing data date in the provider guide)'
 
   # The base's repository must be reachable here: BASE_SOURCE overrides the
   # source .base-sync.json records, which may be a path on a developer's machine.

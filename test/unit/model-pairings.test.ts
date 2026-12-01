@@ -3,9 +3,12 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { afterEach, describe, expect, it } from "vitest";
+import { classifierCandidates } from "../../extensions/lib/models/classifier-model.ts";
 import { bundledSources, setCatalogSourcesForTest } from "../../extensions/lib/models/model-catalog-data.ts";
 import { currentCatalog } from "../../extensions/lib/models/model-catalog.ts";
 import { PAIRING_BARS, PAIRING_TABLE, PAIRINGS_AS_OF, pairedModel } from "../../extensions/lib/models/model-pairings.ts";
+import { setModelTierOverridesForTest } from "../../extensions/lib/models/model-tier.ts";
+import { resolveSubagentModel } from "../../extensions/lib/models/subagent-model.ts";
 import { catalogSources, type FixtureModel, pinCatalog } from "./catalog-fixture.ts";
 
 const model = (provider: string, id: string, input: number, extra: Partial<Model<Api>> = {}) =>
@@ -42,6 +45,17 @@ describe("pairedModel", () => {
 		expect(pairedModel("classifier", [opus, sonnet, haiku], haiku)).toEqual({ kind: "session" });
 		const k31 = model("moonshotai", "kimi-k3.1-pro", 2);
 		expect(pairedModel("subagent", [k31, model("moonshotai", "kimi-k2.7-code", 0.95)], k31)).toEqual({ kind: "session" });
+	});
+
+	it("leaves both roles to the cost algorithm when the user assigns the alternate to the tiny tier", () => {
+		pinCatalog(ANTHROPIC);
+		setModelTierOverridesForTest({ "anthropic/claude-sonnet-5-5": "tiny" });
+		const pool = [opus, sonnet, haiku];
+		expect(pairedModel("subagent", pool, sonnet)).toEqual({ kind: "session" });
+		expect([pairedModel("subagent", pool, opus), pairedModel("classifier", pool, opus)]).toEqual([undefined, undefined]);
+		const input = { available: pool, sessionModel: opus };
+		expect(resolveSubagentModel(input)).toMatchObject({ source: "session", model: opus });
+		expect(classifierCandidates(input).candidates).toEqual([{ source: "session", model: opus }]);
 	});
 
 	it("leaves a session model the table does not name to the cost algorithm", () => {
@@ -219,6 +233,11 @@ describe("PAIRING_TABLE against its scores", () => {
 		expect(PAIRINGS_AS_OF).toBe(SCORES.asOf);
 	});
 
+	it("publishes the pairing data date in the provider guide", () => {
+		const guide = readFileSync(new URL("../../docs/guide/providers-and-models.md", import.meta.url), "utf8");
+		expect(guide).toContain(PAIRINGS_AS_OF);
+	});
+
 	it("derives every row from the scores by the rule, the listed overrides aside", () => {
 		const isTiny = tinyInBundledCatalog();
 		const mismatches: string[] = [];
@@ -277,7 +296,7 @@ describe("PAIRING_TABLE against its scores", () => {
 		const isTiny = tinyInBundledCatalog();
 		// Opus 5 (44.2, no low score): Haiku 5.5 is 7.7 below at maximum effort, within 14.
 		expect(derivedPick("anthropic/claude-opus-5", "classifier", isTiny)).toBe("anthropic/claude-haiku-5-5");
-		// DeepSeek publishes no low-effort scores: V4.1 Flash 1017 (32.6) is above V4 Pro (23.1).
+		// DeepSeek publishes no low-effort scores: V4.1 Flash 1017 (32.4) is above V4 Pro (23.1).
 		expect(derivedPick("deepseek/deepseek-v4-pro-0813", "classifier", isTiny)).toBe("deepseek/deepseek-v4.1-flash-1017");
 		// Fable 5.2 has a low-effort score, and its nearest current model there, Opus 5.5, is 19.1 below: it screens itself.
 		expect(gap(53.9, 34.8)).toBe(19.1);

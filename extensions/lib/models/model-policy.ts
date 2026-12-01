@@ -352,6 +352,16 @@ export function isExperimentalBuild(id: string): boolean {
 	return /-exp(?:$|[-:])|experimental/i.test(id);
 }
 
+/**
+ * A build of a model tuned for one field (`gpt-6.2-astra-healthcare`): the
+ * same line at the same price, sold for that field. It is never picked
+ * automatically, never suggested as an upgrade, and it does not replace the
+ * general model it is built from.
+ */
+export function isDomainBuild(id: string): boolean {
+	return /-healthcare(?:$|[-:])/i.test(id);
+}
+
 /** A positive finite catalog context window, the only value safe to compare windows by. */
 export function hasCatalogContextWindow(model: { contextWindow?: number }): model is { contextWindow: number } {
 	return Number.isFinite(model.contextWindow) && (model.contextWindow as number) > 0;
@@ -535,19 +545,14 @@ export async function withReasoningFallback<R extends { stopReason: string; erro
 export function findConfigured(available: Model<Api>[], configured: string): Model<Api> | undefined {
 	const wanted = configured.trim();
 	if (!wanted) return undefined;
-	const qualified = available.find((model) => `${model.provider}/${model.id}` === wanted);
-	if (qualified) return qualified;
-	const byId = available.find((model) => model.id === wanted);
-	if (byId) return byId;
 	const slash = wanted.indexOf("/");
 	if (slash > 0) {
+		// A gateway's bare ID can look exactly like another provider's qualified choice.
+		const exact = available.find((model) => modelSpec(model) === wanted);
+		if (exact) return exact;
 		const provider = wanted.slice(0, slash);
 		const idPrefix = wanted.slice(slash + 1);
-		const inProvider = available.filter((model) => model.provider === provider);
-		const exact = inProvider.find((model) => model.id === idPrefix);
-		if (exact) return exact;
-		const prefixed = inProvider.find((model) => model.id.startsWith(idPrefix));
-		if (prefixed) return prefixed;
+		return available.find((model) => model.provider === provider && model.id.startsWith(idPrefix));
 	}
-	return available.find((model) => model.id.startsWith(wanted));
+	return available.find((model) => model.id === wanted) ?? available.find((model) => model.id.startsWith(wanted));
 }

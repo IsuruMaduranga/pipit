@@ -23,13 +23,15 @@ import {
 	unescapeLiteral,
 } from "../../extensions/lib/rules/matcher.ts";
 import { isProtectedPath } from "../../extensions/lib/rules/protected-paths.ts";
+import { shellQuote } from "../../extensions/lib/shell/shell-quote.ts";
 import { brand } from "../../extensions/lib/profile/brand.mjs";
 import { HAVE_POWERSHELL, psParse, POWERSHELL_TEST_TIMEOUT } from "./helpers/powershell-parse.ts";
 
 // This file covers the base's handling of grep, find and ls, which a profile may turn off.
 useShippedProfileWithAllTools();
 
-const CWD = "/home/user/project";
+// Path rules consult the filesystem. Use the test home to avoid macOS's /home automounter.
+const CWD = forwardSlashes(join(homedir(), "project"));
 
 /**
  * A rule pattern for an absolute path, in the spelling that matches on this
@@ -963,10 +965,11 @@ describe("decide", () => {
 			const root = realpathSync.native(mkdtempSync(join(tmpdir(), "oc-ws-")));
 			try {
 				const project = join(root, "project");
-				const workspace = join(root, "extra");
+				const workspace = join(root, "extra workspace");
 				mkdirSync(project);
 				mkdirSync(workspace);
-				const call = { ...base, cwd: project, mode: "auto" as const, toolName: "bash", subject: `touch ${forwardSlashes(join(workspace, "x"))}`, workspaceDirs: [workspace] };
+				const target = shellQuote(forwardSlashes(join(workspace, "x")));
+				const call = { ...base, cwd: project, mode: "auto" as const, toolName: "bash", subject: `touch ${target}`, workspaceDirs: [workspace] };
 				expect(decide({ ...call, claudeCodeFastPaths: true }).decision).toBe("allow");
 				expect(decide(call).decision).toBe("classify");
 			} finally {
@@ -1434,6 +1437,29 @@ describe("PERMISSIONS-REVIEW-2026-09-05 medium findings", () => {
 			expect(decide({ ...base, toolName: "web_fetch", subject: "https://docs.example.com.evil.test/a", allow }).decision).toBe("ask");
 		});
 
+		it("fetches a preapproved documentation page without asking, once no rule decided it", () => {
+			const docs = "https://docs.python.org/3/library/json.html";
+			for (const mode of ["default", "acceptEdits", "dontAsk"] as const) {
+				expect(decide({ ...base, mode, toolName: "web_fetch", subject: docs })).toEqual({ decision: "allow", cause: "preapproved" });
+				expect(decide({ ...base, mode, toolName: "web_fetch", subject: "https://example.com/" }).decision).not.toBe("allow");
+			}
+			// A GitHub repository counts only at its root and on its main branch.
+			expect(decide({ ...base, toolName: "web_fetch", subject: "https://github.com/anthropics/claude-code" }).decision).toBe("allow");
+			expect(decide({ ...base, toolName: "web_fetch", subject: "https://docs.python.org.evil.test/3/" }).decision).toBe("ask");
+			// Deny and ask rules still bind it.
+			expect(decide({ ...base, toolName: "web_fetch", subject: docs, deny: parseRules(["WebFetch(domain:docs.python.org)"]) }).decision).toBe("deny");
+			expect(decide({ ...base, toolName: "web_fetch", subject: docs, ask: parseRules(["WebFetch"]) }).decision).toBe("ask");
+			// A URL glob rule matches the raw spelling, so only a URL spelled as fetched counts as preapproved.
+			const globDeny = parseRules(["WebFetch(https://docs.python.org/*)"]);
+			for (const spelling of ["http://docs.python.org/3/", "https://DOCS.python.org/3/", "HTTPS://docs.python.org/3/"]) {
+				expect(decide({ ...base, toolName: "web_fetch", subject: spelling, deny: globDeny }).decision).toBe("ask");
+			}
+			// Auto mode skips the classifier for it on every model; any other page is classified.
+			expect(decide({ ...base, mode: "auto", claudeCodeFastPaths: true, toolName: "web_fetch", subject: docs }).decision).toBe("allow");
+			expect(decide({ ...base, mode: "auto", toolName: "web_fetch", subject: docs })).toEqual({ decision: "allow", cause: "preapproved" });
+			expect(decide({ ...base, mode: "auto", claudeCodeFastPaths: true, toolName: "web_fetch", subject: "https://example.com/" }).decision).toBe("classify");
+		});
+
 		it("judges monitor's command with bash-rule semantics", () => {
 			const allow = parseRules(["monitor(tail:*)"]);
 			expect(decide({ ...base, toolName: "monitor", subject: "tail -f app.log", allow }).decision).toBe("allow");
@@ -1501,7 +1527,7 @@ describe("PERMISSIONS-REVIEW-2026-09-05 medium findings", () => {
 describe("an allow rule never covers a redirect outside the working space (PR #12 review)", () => {
 	const allow = parseRules(["Bash(echo:*)", "Bash(npm test:*)", "Bash(cat:*)", "Bash(cd:*)", "Bash(echo x > /etc/hosts)"]);
 	// A real directory: redirect targets are judged where they resolve.
-	const cwd = realpathSync.native(mkdtempSync(join(tmpdir(), "redirects-")));
+	const cwd = realpathSync.native(mkdtempSync(join(tmpdir(), "redirect targets-")));
 	afterAll(() => rmSync(cwd, { recursive: true, force: true }));
 	const at = (command: string, mode: "default" | "auto" | "dontAsk" | "acceptEdits" = "default") =>
 		decide({ toolName: "bash", subject: command, cwd, resolvedCwd: cwd, mode, deny: [], ask: [], allow });
@@ -1526,19 +1552,35 @@ describe("an allow rule never covers a redirect outside the working space (PR #1
 		expect(decide({ toolName: "bash", subject: 'echo "unterminated > /etc/passwd', cwd, resolvedCwd: cwd, mode: "default", deny: [], ask: [], allow: bare }).decision).toBe("ask");
 	});
 
-	it("sends an auto-mode write into a workspace directory to the classifier, and allows a read there", () => {
-		const shared = realpathSync.native(mkdtempSync(join(tmpdir(), "redirects-ws-")));
+	it("sends an auto-mode write into a workspace directory to the classifier, and allows a read there", ({ onTestFinished }) => {
+		const shared = realpathSync.native(mkdtempSync(join(tmpdir(), "redirect workspace-")));
+		onTestFinished(() => rmSync(shared, { recursive: true, force: true }));
 		const inWorkspace = (command: string, mode: "default" | "auto") =>
 			decide({ toolName: "bash", subject: command, cwd, resolvedCwd: cwd, mode, deny: [], ask: [], allow, workspaceDirs: [shared] }).decision;
-		const file = forwardSlashes(join(shared, "build.sh"));
+		const file = shellQuote(forwardSlashes(join(shared, "build.sh")));
 		expect(inWorkspace(`echo x > ${file}`, "auto")).toBe("classify");
 		expect(inWorkspace(`echo x > ${file}`, "default")).toBe("allow");
 		expect(inWorkspace(`cat < ${file}`, "auto")).toBe("allow");
-		rmSync(shared, { recursive: true, force: true });
+	});
+
+	it("never lets a PowerShell rule cover a redirection into a file, judged from the parse", { timeout: POWERSHELL_TEST_TIMEOUT }, async () => {
+		const psAllow = parseRules(["PowerShell(git status:*)"]);
+		const ps = async (command: string, mode: "default" | "auto" = "default", parsed = HAVE_POWERSHELL) =>
+			decide({ toolName: "powershell", subject: command, cwd, resolvedCwd: cwd, mode, deny: [], ask: [], allow: psAllow, ...(parsed ? { powershellParse: await psParse(command) } : {}) });
+		// Unparsed, any `>` counts as a redirection.
+		expect((await ps("git status > $PROFILE", "default", false)).decision).toBe("ask");
+		expect((await ps("git status > $PROFILE", "auto", false)).decision).toBe("classify");
+		expect(await ps("git status --short", "default", false)).toMatchObject({ decision: "allow", cause: "rule" });
+		if (!HAVE_POWERSHELL) return;
+		expect((await ps("git status > $PROFILE")).decision).toBe("ask");
+		expect((await ps("git status 2> C:/Windows/x.log")).decision).toBe("ask");
+		// A stream merge or `$null` writes no file.
+		for (const command of ["git status 2>&1", "git status > $null"]) expect(await ps(command), command).toMatchObject({ decision: "allow", cause: "rule" });
 	});
 
 	it("still allows redirects inside the working space and to devices", () => {
-		for (const command of ["echo x > out.txt", "npm test > logs/test.log 2>&1", "npm test 2>/dev/null", "echo x >&2", "cat < README.md", "npm test > out.log && cd dist", `echo x > ${forwardSlashes(join(cwd, "a.txt"))}`]) {
+		const file = shellQuote(forwardSlashes(join(cwd, "a.txt")));
+		for (const command of ["echo x > out.txt", "npm test > logs/test.log 2>&1", "npm test 2>/dev/null", "echo x >&2", "cat < README.md", "npm test > out.log && cd dist", `echo x > ${file}`]) {
 			expect(at(command).decision, command).toBe("allow");
 		}
 	});

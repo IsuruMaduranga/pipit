@@ -16,6 +16,7 @@ import { SUBAGENT_HANDBACK, type HandbackSlot } from "../../lib/agents/subagent-
 import type { ChildOutcome } from "./outcome.ts";
 import { addUsage, emptyUsage, type UsageTotals } from "../../lib/agents/usage.ts";
 import { type RunFailure, subagentResultText } from "../../lib/agents/subagent-text.ts";
+import { savedFilesNote } from "../../lib/agents/web-fetch-agent.ts";
 
 /** Where a guard in the child reports that it stopped the turn (the tracker; runner.ts wires it to the child's bus). */
 export interface TurnFailureSink {
@@ -31,6 +32,8 @@ interface TrackedEvent {
 	toolName?: string;
 	args?: unknown;
 	message?: { role?: string; content?: unknown; usage?: unknown; stopReason?: string; errorMessage?: string };
+	/** A finished tool call's result (`tool_execution_end`). */
+	result?: { details?: unknown };
 }
 
 /**
@@ -42,7 +45,7 @@ export class SessionTurnTracker implements HandbackSlot, TurnFailureSink {
 	toolCalls = 0;
 	/** What the child did this turn, for auto mode's return review. */
 	actions: ChildAction[] = [];
-	readonly usage: UsageTotals = emptyUsage();
+	usage: UsageTotals = emptyUsage();
 	/** Final assistant text of the turn in progress (or the last finished one). */
 	turnText = "";
 	/** Set when the turn's last assistant message ended with a provider error; cleared by a later success. */
@@ -66,12 +69,26 @@ export class SessionTurnTracker implements HandbackSlot, TurnFailureSink {
 	 * pi started this turn's run (`agent_start`). With the session idle again
 	 * the run has ended, even before `agent_settled` reaches this tracker (pi
 	 * awaits the child's extension handlers first): a kill then finds a turn
-	 * that finished on its own (runner.ts `settledInPi`).
+	 * that finished on its own (runner.ts `markInterruptedTurn`).
 	 */
 	runStarted = false;
+	/**
+	 * Set for the built-in web-fetch agent (`trackSavedWebFiles`): the folder
+	 * its web_fetch saves binary bodies in, and the files this turn saved.
+	 */
+	private savedWeb: { dir: string; paths: Set<string> } | undefined;
+
+	/** This run is the built-in web-fetch agent: its turns' outcomes carry the saved-files note for the hand-back. */
+	trackSavedWebFiles(dir: string): void {
+		this.savedWeb = { dir, paths: new Set() };
+	}
 
 	/** Call when a new turn is started (a prompt sent while idle). */
 	beginTurn(): void {
+		// A stopped turn can still receive final usage before the next turn starts.
+		// Give the new turn its own totals so it cannot change the previous report.
+		this.usage = { ...this.usage };
+		this.savedWeb?.paths.clear();
 		this.turnText = "";
 		this.providerError = undefined;
 		this.aborted = undefined;
@@ -119,6 +136,12 @@ export class SessionTurnTracker implements HandbackSlot, TurnFailureSink {
 				if (event.toolName && event.toolName !== SUBAGENT_HANDBACK) recordAction(this.actions, event.toolName, event.args);
 				return false;
 			}
+			case "tool_execution_end": {
+				// The tool's own details, never the model's text: web_fetch names the file it saved (tools/web-fetch/index.ts).
+				const saved = event.toolName === "web_fetch" ? (event.result?.details as { savedFile?: unknown } | undefined)?.savedFile : undefined;
+				if (typeof saved === "string") this.savedWeb?.paths.add(saved);
+				return false;
+			}
 			case "message_end": {
 				if (event.message?.role !== "assistant") return false;
 				addUsage(this.usage, event.message.usage);
@@ -146,7 +169,9 @@ export class SessionTurnTracker implements HandbackSlot, TurnFailureSink {
 
 	/** The outcome of the turn that just settled. */
 	turnOutcome(): ChildOutcome {
-		return finishOutcome(this.result, this.providerError, this.toolCalls, this.usage, this.actions, this.aborted, this.harnessStop);
+		const outcome = finishOutcome(this.result, this.providerError, this.toolCalls, this.usage, this.actions, this.aborted, this.harnessStop);
+		if (!this.savedWeb) return outcome;
+		return { ...outcome, harnessNote: savedFilesNote(this.savedWeb.dir, [...this.savedWeb.paths]) };
 	}
 }
 

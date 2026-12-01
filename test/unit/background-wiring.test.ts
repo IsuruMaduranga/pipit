@@ -166,11 +166,11 @@ describe("background wiring: monitor batching", () => {
 		expect(batchMessage!.options).toMatchObject({ deliverAs: "steer", triggerTurn: true });
 	});
 
-	it("a monitor's end is withheld when task_output already returned its finished output", async () => {
+	it.each([0, 3])("retains only the extra completion details after task_output reads a monitor with exit code %i", async (code) => {
 		const fake = mount();
 		const ctx = liveSessionCtx();
 		const monitor = fake.tools.get("monitor")!;
-		const start = (await monitor.execute("c1", { command: "echo one; echo two", description: "short" }, undefined, undefined, ctx)) as {
+		const start = (await monitor.execute("c1", { command: `echo one; echo two; exit ${code}`, description: "short" }, undefined, undefined, ctx)) as {
 			details: { taskId: string };
 		};
 		const taskOutput = fake.tools.get("task_output")!;
@@ -179,7 +179,14 @@ describe("background wiring: monitor batching", () => {
 		};
 		expect(result.content[0].text).toContain("two");
 		await new Promise((resolve) => setTimeout(resolve, DEFAULT_COALESCE_MS + 50));
-		expect(fake.sentMessages.filter((m) => m.message.customType === "task-notification")).toHaveLength(0);
+		const notifications = fake.sentMessages.filter((m) => m.message.customType === "task-notification");
+		if (code === 0) {
+			expect(notifications).toHaveLength(0);
+		} else {
+			expect(notifications).toHaveLength(1);
+			const text = (notifications[0].message.content as Array<{ text: string }>)[0].text;
+			expect(text).toContain(summaryTag(monitorEndedSummary("short", "failed", true, `exit code ${code}`)));
+		}
 	});
 
 	it("task_stop ends a still-running monitor; task_output then reports it stopped", async () => {
@@ -622,6 +629,13 @@ async function freshSessionNotify(reason: string) {
 	return notify;
 }
 
+/**
+ * A test that streams a real 12,000-line command. Each takes under a second
+ * alone or under CPU load (macOS and Linux, 2026-11-29); the full suite on a
+ * 4-CPU CI runner once took one past the default 5 s.
+ */
+const LONG_STREAM_MS = 15_000;
+
 describe("background wiring: monitor lifecycle (LIFECYCLE-REVIEW-2026-09-06)", () => {
 	it("H1: a monitor whose command ends after session_shutdown repaints nothing, notifies nothing, and never throws", async () => {
 		const fake = mount();
@@ -778,24 +792,26 @@ describe("background wiring: monitor lifecycle (LIFECYCLE-REVIEW-2026-09-06)", (
 		expect(silent).not.toContain(words.tasks.noOutputYet);
 	});
 
-	it("a monitor's deadline ends it with Claude Code 2.1.327's expiry line in its last batch, and no stopped notice", async () => {
+	it.each([0, MONITOR_BATCH_MAX_LINES + 10])("the monitor keeps its expiry notice with %i pending events, and sends no stopped notice", async (events) => {
 		const fake = mount();
 		const ctx = liveSessionCtx();
+		if (events > 0) await fake.fire("agent_start", {}, ctx);
 		const start = (await fake.tools.get("monitor")!.execute(
 			"c1",
-			{ command: "echo one; sleep 30", description: "slow", timeout_ms: 1000 },
+			{ command: `for ((i=0; i<${events}; i++)); do echo event; done; sleep 30`, description: "slow", timeout_ms: 1000 },
 			undefined,
 			undefined,
 			ctx,
 		)) as { details: { taskId: string } };
-		for (let waited = 0; fake.sentMessages.length === 0 && waited < 5000; waited += 50) {
-			await new Promise((resolve) => setTimeout(resolve, 50));
+		if (events > 0) {
+			// A profile can read the finished output while the expiry is still queued.
+			await fake.tools.get("task_output")!.execute("c2", { task_id: start.details.taskId, block: true, timeout: 5000 }, undefined, undefined, ctx);
 		}
-		await new Promise((resolve) => setTimeout(resolve, DEFAULT_COALESCE_MS + 300));
+		await vi.waitFor(() => expect(fake.sentMessages).not.toHaveLength(0), { timeout: 3000 });
 		const texts = fake.sentMessages.map((m) => (m.message.content as Array<{ text?: string }>)[0]?.text ?? "");
 		const all = texts.join("\n");
 		expect(all).toContain(`<task-id>${start.details.taskId}</task-id>`);
-		expect(all).toContain(escapeTaskText(words.monitor.expired({ duration: "1s", events: 1 })));
+		expect(all).toContain(escapeTaskText(words.monitor.expired({ duration: "1s", events })));
 		expect(all).not.toContain(summaryTag(monitorEndedSummary("slow", "killed", true)));
 		expect(all).not.toContain("<status>");
 	});
@@ -943,7 +959,7 @@ describe("background wiring: monitor lifecycle (LIFECYCLE-REVIEW-2026-09-06)", (
 		}
 	});
 
-	it("a one-shot monitor past the in-memory cap persists every line from its spool", async () => {
+	it("a one-shot monitor past the in-memory cap persists every line from its spool", { timeout: LONG_STREAM_MS }, async () => {
 		const dir = mkdtempSync(join(tmpdir(), "monitor-oneshot-spool-"));
 		try {
 			const fake = mount();
@@ -977,7 +993,7 @@ describe("background wiring: monitor lifecycle (LIFECYCLE-REVIEW-2026-09-06)", (
 		}
 	});
 
-	it("a session-less one-shot monitor past the in-memory cap still spools every line", async () => {
+	it("a session-less one-shot monitor past the in-memory cap still spools every line", { timeout: LONG_STREAM_MS }, async () => {
 		const fake = mount();
 		const persisted = vi.spyOn(toolResultWords, "persisted");
 		await fake.tools.get("monitor")!.execute(
@@ -1000,7 +1016,7 @@ describe("background wiring: monitor lifecycle (LIFECYCLE-REVIEW-2026-09-06)", (
 		}
 	});
 
-	it("a one-shot monitor past the in-memory cap whose spool fails says only the tail was kept", async () => {
+	it("a one-shot monitor past the in-memory cap whose spool fails says only the tail was kept", { timeout: LONG_STREAM_MS }, async () => {
 		const dir = mkdtempSync(join(tmpdir(), "monitor-oneshot-spool-fail-"));
 		spool.fail = true;
 		try {
@@ -1171,20 +1187,25 @@ describe("background wiring: state across /reload, /tree and compaction", () => 
 		// A pi of 1.2.0 or later, whatever pi is installed.
 		piModel.customRunsFireBeforeAgentStart = true;
 		try {
+			const args = { delaySeconds: 60, prompt: "poll the deploy", reason: "r", noop: true };
+			const branch: unknown[] = [
+				{ type: "custom_message", customType: "wakeup", timestamp: new Date(now - 60_000).toISOString(), details: {} },
+				{ type: "message", message: { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "w1", name: "schedule_wakeup", arguments: args }] } },
+			];
+			const ctx = liveSessionCtx({ sessionManager: { getBranch: () => branch } });
+			const original = mount();
+			const scheduled = await cronCall(original, "schedule_wakeup", args, ctx);
+			branch.push({ type: "message", message: { role: "toolResult", toolCallId: "w1", toolName: "schedule_wakeup", ...scheduled, timestamp: now } });
+			await original.fire("session_shutdown", { reason: "reload" }, ctx);
 			// The factory re-run of a /reload: no prompt() has run in this instance.
 			const fake = createFakePi();
 			backgroundExtension(fake.pi as never);
-			const branch = [
-				{ type: "custom_message", customType: "wakeup", timestamp: new Date(now - 60_000).toISOString(), details: {} },
-				{ type: "message", message: { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "w1", name: "schedule_wakeup", arguments: { delaySeconds: 60, prompt: "poll the deploy", reason: "r", noop: true } }] } },
-				{ type: "message", message: { role: "toolResult", toolCallId: "w1", toolName: "schedule_wakeup", content: [], details: { scheduledFor: now + 60_000, jobId: "abc12345", startedAt: now - 60_000 }, timestamp: now } },
-			];
-			await fake.fire("session_start", { reason: "reload" }, liveSessionCtx({ sessionManager: { getBranch: () => branch } }));
+			await fake.fire("session_start", { reason: "reload" }, ctx);
 			await vi.advanceTimersByTimeAsync(60_000 + DEFAULT_COALESCE_MS);
 			expect(fake.sentUserMessages).toEqual([]);
 			const wakeups = fake.sentMessages.filter((m) => m.message.customType === "wakeup");
 			expect(wakeups).toHaveLength(1);
-			expect(wakeups[0].message.details).toMatchObject({ jobId: "abc12345", noOpStreak: 1 });
+			expect(wakeups[0].message.details).toMatchObject({ jobId: scheduled.details.jobId, noOpStreak: 1 });
 		} finally {
 			piModel.customRunsFireBeforeAgentStart = undefined;
 		}

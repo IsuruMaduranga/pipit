@@ -10,6 +10,9 @@
  * usual renderer shows its text.
  */
 
+import { peerAddress } from "../../lib/peers/address.ts";
+import { stripReminderBlocks, textContent, type ToolRenderSpec } from "../../lib/ui/tui-render.ts";
+
 interface RunDetails {
 	agentRuns?: Array<{ name?: unknown }>;
 	background?: unknown;
@@ -19,6 +22,15 @@ interface RunDetails {
 }
 
 const BACKGROUNDED = "Backgrounded agent";
+
+/** The foreground review puts its warning in a separate reminder before the report. */
+export const agentReportDisplay: NonNullable<ToolRenderSpec["result"]> = (result, _args, _isError, expanded) => {
+	if (!expanded) return undefined;
+	const first = result.content[0];
+	const warning = first?.type === "text" && first.text?.match(/^<system-reminder>\n(SECURITY WARNING: [\s\S]+)\n<\/system-reminder>$/)?.[1];
+	if (!warning) return undefined;
+	return [warning, textContent(stripReminderBlocks({ content: result.content.slice(1) }))].filter(Boolean).join("\n");
+};
 
 /** An Agent result: the line for a background launch. */
 export function agentResultDisplay(details: unknown, view: { expanded: boolean; prompt?: string; expandHint: string | null }): string | undefined {
@@ -37,7 +49,8 @@ export function agentResultDisplay(details: unknown, view: { expanded: boolean; 
 /** A SendMessage result: the line for a message whose reply comes later as a notification (a one-shot reply is a report and shows as text). */
 export function sendMessageResultDisplay(details: unknown): string | undefined {
 	const d = details as RunDetails | undefined;
-	const name = d?.agentRuns?.[0]?.name;
+	const peer = (details as { peer?: unknown } | undefined)?.peer;
+	const name = d?.agentRuns?.[0]?.name ?? (typeof peer === "string" ? peerAddress(peer) : undefined);
 	if (d?.pending !== true || typeof name !== "string" || !name) return undefined;
 	return d.steered === true ? `Message queued for ${name}` : `Message sent to ${name}`;
 }

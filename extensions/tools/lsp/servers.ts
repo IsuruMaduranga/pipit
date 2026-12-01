@@ -9,15 +9,19 @@ import { existsSync } from "node:fs";
 import { dirname, extname, join } from "node:path";
 import type { LspFailure } from "./text.ts";
 import { ancestorDirs } from "../../lib/context/instructions.ts";
+import type { ResolvedLanguageServer } from "../../lib/profile/language-servers.ts";
+import type { ResolvedPluginServer } from "./plugin-servers.ts";
 
 export interface ServerConfig {
 	command: string;
 	args: string[];
+	/** Client identity shared by several document languages. Defaults to the language ID. */
+	sharedId?: string;
 	/** Files that mark the project root for this language. */
 	rootMarkers: string[];
 }
 
-const LANGUAGE_BY_EXTENSION: Record<string, string> = {
+export const LANGUAGE_BY_EXTENSION: Readonly<Record<string, string>> = {
 	".ts": "typescript",
 	".tsx": "typescriptreact",
 	".mts": "typescript",
@@ -33,13 +37,18 @@ const LANGUAGE_BY_EXTENSION: Record<string, string> = {
 	".java": "java",
 };
 
-const TS_MARKERS = ["tsconfig.json", "jsconfig.json", "package.json"];
+const TYPESCRIPT_SERVER: ServerConfig = {
+	command: "typescript-language-server",
+	args: ["--stdio"],
+	rootMarkers: ["tsconfig.json", "jsconfig.json", "package.json"],
+	sharedId: "typescript",
+};
 
 export const SERVERS: Record<string, ServerConfig> = {
-	typescript: { command: "typescript-language-server", args: ["--stdio"], rootMarkers: TS_MARKERS },
-	typescriptreact: { command: "typescript-language-server", args: ["--stdio"], rootMarkers: TS_MARKERS },
-	javascript: { command: "typescript-language-server", args: ["--stdio"], rootMarkers: TS_MARKERS },
-	javascriptreact: { command: "typescript-language-server", args: ["--stdio"], rootMarkers: TS_MARKERS },
+	typescript: TYPESCRIPT_SERVER,
+	typescriptreact: TYPESCRIPT_SERVER,
+	javascript: TYPESCRIPT_SERVER,
+	javascriptreact: TYPESCRIPT_SERVER,
 	python: { command: "pyright-langserver", args: ["--stdio"], rootMarkers: ["pyproject.toml", "setup.py", "setup.cfg", "requirements.txt"] },
 	go: { command: "gopls", args: ["serve"], rootMarkers: ["go.mod", "go.work"] },
 	rust: { command: "rust-analyzer", args: [], rootMarkers: ["Cargo.toml"] },
@@ -50,11 +59,38 @@ export function languageIdForPath(path: string): string | undefined {
 	return LANGUAGE_BY_EXTENSION[extname(path).toLowerCase()];
 }
 
-export function serverForPath(path: string): { languageId: string; config: ServerConfig } | undefined {
-	const languageId = languageIdForPath(path);
+function builtinForExtension(extension: string): { languageId: string; config: ServerConfig } | undefined {
+	const languageId = LANGUAGE_BY_EXTENSION[extension];
 	if (!languageId) return undefined;
 	const config = SERVERS[languageId];
 	return config ? { languageId, config } : undefined;
+}
+
+export function serverForPath(path: string) {
+	return builtinForExtension(extname(path).toLowerCase());
+}
+
+/** Select the editor's server for a lowercase file extension, including the leading dot. */
+export function routeForExtension(
+	extension: string,
+	plugins: ReadonlyMap<string, ResolvedPluginServer>,
+	profileServers: readonly ResolvedLanguageServer[],
+) {
+	const plugin = plugins.get(extension);
+	if (plugin) return { kind: "plugin" as const, server: plugin };
+	const profile = profileServers.find((server) => server.languageByExtension[extension] !== undefined);
+	if (profile) return { kind: "profile" as const, server: profile };
+	const builtin = builtinForExtension(extension);
+	if (builtin) return { kind: "builtin" as const, ...builtin };
+}
+
+export type ServerRoute = NonNullable<ReturnType<typeof routeForExtension>>;
+
+/** The directory the selected server uses to launch and resolve project dependencies. */
+export function rootForRoute(route: ServerRoute, file: string, cwd: string): string {
+	if (route.kind === "plugin") return route.server.workspaceFolder ?? cwd;
+	const markers = route.kind === "profile" ? route.server.rootMarkers : route.config.rootMarkers;
+	return markers.length ? findProjectRoot(file, markers, cwd) : cwd;
 }
 
 /** Nearest ancestor directory containing one of the language's root markers. */

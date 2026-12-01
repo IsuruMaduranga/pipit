@@ -12,9 +12,9 @@
  *
  * 1. Isolates all state under the brand's state dir (`~/.onecode`;
  *    PI_CODING_AGENT_DIR, set unconditionally; `<envPrefix>_AGENT_DIR`
- *    relocates it), so an existing `pi` install on the same machine is never
- *    touched, and spawned commands get the user's own environment back
- *    (app-launch.mjs).
+ *    relocates it, pi's `--agent-dir` is dropped), so an existing `pi` install
+ *    on the same machine is never touched, and spawned commands get the
+ *    user's own environment back (app-launch.mjs).
  * 2. Registers this extension package (from the app's node_modules) in the
  *    isolated settings, so pi's package manager loads the extensions, themes,
  *    and bundled agents exactly as a `pi install` would, and turns off pi's
@@ -27,8 +27,9 @@
  *    (update-check.mjs), with an install-method-aware upgrade hint, and marks
  *    pi's changelog seen so a pin bump shows no pi release notes.
  *
- * Two subcommands never reach pi: `<bin> --version` (the app's version) and
- * `<bin> doctor` (the setup report, extensions/commands/doctor/cli.ts).
+ * Three subcommands never reach pi: `<bin> --version` (the app's version),
+ * `<bin> doctor` (the setup report, extensions/commands/doctor/cli.ts) and
+ * `<bin> peers` (messages to running sessions, extensions/agents/peers/cli.ts).
  *
  * Plain JS with node builtins and this package's own .mjs modules only: it
  * runs in plain Node, under node_modules, before pi's TypeScript loader. pi is
@@ -40,7 +41,7 @@ import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { applyLauncherEnv, firstRunSettings, installMethodFor } from "./app-launch.mjs";
+import { applyLauncherEnv, firstRunSettings, installMethodFor, withoutAgentDir } from "./app-launch.mjs";
 import { brand, envName, productBrand, withoutProfileFlags } from "../profile/brand.mjs";
 import { withCompactionKeepBackfilled } from "./compaction-keep.mjs";
 import { withReplacedBuiltinsOff } from "./replaced-builtins.mjs";
@@ -49,13 +50,16 @@ import { createUpdateCheck, minReleaseAgeFor, UPGRADE_COMMANDS } from "./update-
 /**
  * pi's exit hint with the app's command name. pi prints the label (dim, so
  * ANSI codes may follow it), then `pi [--session-dir <dir>] --session <id>`
- * after a space (before pi 1.6.0) or on its own line (pi 1.6.0 on). Only the
- * command word right after the label changes: a session directory whose path
- * holds " pi --session " stays as written.
+ * after a space (before pi 1.6.0) or on its own line (pi 1.6.0 on). From pi
+ * 1.7.0 the command also names the agent directory first (`--agent-dir
+ * <dir>`, quoted when it needs it) whenever that is not pi's own, which is
+ * always under the app: the app sets the directory itself, so the pair is
+ * dropped. Only the command word right after the label changes otherwise: a
+ * session directory whose path holds " pi --session " stays as written.
  */
 export function rebrandResumeHint(chunk, bin) {
 	if (!chunk.includes("To resume this session:")) return chunk;
-	return chunk.replace(/(To resume this session:(?:\x1b\[[0-9;]*m)*\s+)pi (--session(?:-dir)? )/, `$1${bin} $2`);
+	return chunk.replace(/(To resume this session:(?:\x1b\[[0-9;]*m)*\s+)pi (?:--agent-dir (?:'(?:[^']|'\\'')*'|\S+) )?(--session(?:-dir)? )/, `$1${bin} $2`);
 }
 
 /**
@@ -99,9 +103,13 @@ export async function createApp({ appVersion, corePath, argv: processArgv, resol
 
 	// --- fast path: --version reports the app, not the harness ----------------
 	// The choice of profile is already read (lib/profile/brand.mjs); pi never sees its flags.
-	const argv = withoutProfileFlags(processArgv.slice(2), productBrand);
+	// Nor `--agent-dir <dir>`: the app sets the agent directory itself (above), and
+	// from pi 1.7.0 the flag would move it to settings that do not load the app's
+	// extensions. Every path below, pi's subcommands included, reads this argv.
+	const argv = withoutAgentDir(withoutProfileFlags(processArgv.slice(2), productBrand));
+	const versionLine = `${appVersion} (pi ${piVersion ?? "unknown"})\n`;
 	if (argv[0] === "--version" || argv[0] === "-v") {
-		process.stdout.write(`${appVersion} (pi ${piVersion ?? "unknown"})\n`);
+		process.stdout.write(versionLine);
 		process.exit(0);
 	}
 
@@ -113,6 +121,23 @@ export async function createApp({ appVersion, corePath, argv: processArgv, resol
 	// extension package is registered first (step 2 below) so the report sees the
 	// same settings a session would.
 	const runDoctor = argv[0] === "doctor";
+
+	// --- fast path: `<bin> peers …` talks to running sessions without one of its own ---
+	// It reads and writes only the peer registry under the state folder, so it
+	// runs before the settings are touched. It sets the exit code and returns:
+	// process.exit() would drop what a pipe has not read yet (an answer over
+	// 64 KB on macOS), and nothing here keeps the process alive.
+	if (argv[0] === "peers") {
+		try {
+			const { runPeersCli, processOptions } = await loadCli(join("extensions", "agents", "peers", "cli.ts"));
+			process.exitCode = await runPeersCli(argv.slice(1), processOptions());
+		} catch (error) {
+			// 70 is the command's own code for "the command itself failed" (extensions/agents/peers/cli.ts EXIT.failed); 2 means "no answer" there.
+			process.stderr.write(`${brand.bin} peers: could not run: ${error?.stack ?? error}\n`);
+			process.exitCode = 70;
+		}
+		return;
+	}
 
 	// --- 2. Register the extension package in the isolated settings -----------
 	// pi resolves local-path package sources in place (no copying), so pointing
@@ -203,48 +228,62 @@ export async function createApp({ appVersion, corePath, argv: processArgv, resol
 	}
 
 	if (runDoctor) {
+		// The doctor runs before pi translates --offline into PI_OFFLINE.
+		const offlineOption = argv.find((arg) => arg === "--offline" || arg === "--");
+		if (offlineOption === "--offline") process.env.PI_OFFLINE = "1";
 		process.exitCode = await runDoctorCli();
-		process.exit();
+		// Exit once the report is flushed: process.exit() right after a write can
+		// cut piped output past 64 KB on macOS, and without an exit the update
+		// lookup's socket keeps the process open for about a second.
+		process.stdout.write("", () => process.exit());
+		return;
 	}
 
 	/**
-	 * Load `extensions/commands/doctor/cli.ts` with pi's own jiti and run it. pi's loader
-	 * aliases `@earendil-works/pi-ai` onto its compat entry for extension code;
-	 * mirrored here so the module resolves the same way it does inside a session.
-	 * Any failure prints a plain error and exits 2 — a diagnostic that crashes
-	 * with a stack trace is worse than none.
+	 * Load one of the extension package's command-line modules (a path under
+	 * `corePath`) with pi's own jiti. pi's loader aliases `@earendil-works/pi-ai`
+	 * onto its compat entry for extension code; mirrored here so the module
+	 * resolves the same way it does inside a session.
+	 */
+	async function loadCli(file) {
+		const piRequire = createRequire(piEntry);
+		const jitiModule = await import(pathToFileURL(piRequire.resolve("jiti")).href);
+		const createJiti = jitiModule.createJiti ?? jitiModule.default;
+		const alias = {};
+		try {
+			// Mirror pi's own extension loader (dist/core/extensions/loader.js
+			// getAliases): the bare specifier AND /compat resolve to the compat
+			// entry, while /oauth and /providers/all resolve to their own real
+			// files. jiti applies aliases by PREFIX, so with only the bare key an
+			// import of `@earendil-works/pi-ai/compat` is rewritten to the dead
+			// `<compat.js>/compat` — which crashed `onecode doctor`, whose graph
+			// reaches pi-web-search's `/compat` import (dependencies.ts). The
+			// explicit subpath keys give jiti an exact match that wins over the
+			// bare prefix, so a doctor run resolves pi-ai exactly as a session does.
+			const compatEntry = fileURLToPath(resolve("@earendil-works/pi-ai/compat"));
+			alias["@earendil-works/pi-ai"] = compatEntry;
+			alias["@earendil-works/pi-ai/compat"] = compatEntry;
+			for (const sub of ["oauth", "providers/all"]) {
+				try {
+					alias[`@earendil-works/pi-ai/${sub}`] = fileURLToPath(resolve(`@earendil-works/pi-ai/${sub}`));
+				} catch {
+					// Subpath absent in this pi-ai build; skip it.
+				}
+			}
+		} catch {
+			// No compat entry (older pi-ai): plain resolution of the root entry serves.
+		}
+		const jiti = createJiti(import.meta.url, { moduleCache: false, interopDefault: true, alias });
+		return await jiti.import(join(corePath, file));
+	}
+
+	/**
+	 * Run `extensions/commands/doctor/cli.ts`. Any failure prints a plain error
+	 * and exits 2: a diagnostic that crashes with a stack trace is worse than none.
 	 */
 	async function runDoctorCli() {
 		try {
-			const piRequire = createRequire(piEntry);
-			const jitiModule = await import(pathToFileURL(piRequire.resolve("jiti")).href);
-			const createJiti = jitiModule.createJiti ?? jitiModule.default;
-			const alias = {};
-			try {
-				// Mirror pi's own extension loader (dist/core/extensions/loader.js
-				// getAliases): the bare specifier AND /compat resolve to the compat
-				// entry, while /oauth and /providers/all resolve to their own real
-				// files. jiti applies aliases by PREFIX, so with only the bare key an
-				// import of `@earendil-works/pi-ai/compat` is rewritten to the dead
-				// `<compat.js>/compat` — which crashed `onecode doctor`, whose graph
-				// reaches pi-web-search's `/compat` import (dependencies.ts). The
-				// explicit subpath keys give jiti an exact match that wins over the
-				// bare prefix, so a doctor run resolves pi-ai exactly as a session does.
-				const compatEntry = fileURLToPath(resolve("@earendil-works/pi-ai/compat"));
-				alias["@earendil-works/pi-ai"] = compatEntry;
-				alias["@earendil-works/pi-ai/compat"] = compatEntry;
-				for (const sub of ["oauth", "providers/all"]) {
-					try {
-						alias[`@earendil-works/pi-ai/${sub}`] = fileURLToPath(resolve(`@earendil-works/pi-ai/${sub}`));
-					} catch {
-						// Subpath absent in this pi-ai build; skip it.
-					}
-				}
-			} catch {
-				// No compat entry (older pi-ai): plain resolution of the root entry serves.
-			}
-			const jiti = createJiti(import.meta.url, { moduleCache: false, interopDefault: true, alias });
-			const { runDoctorCli: run } = await jiti.import(join(corePath, "extensions", "commands", "doctor", "cli.ts"));
+			const { runDoctorCli: run } = await loadCli(join("extensions", "commands", "doctor", "cli.ts"));
 			return await run({
 				agentDir,
 				cwd: process.cwd(),
@@ -268,12 +307,20 @@ export async function createApp({ appVersion, corePath, argv: processArgv, resol
 	// only in the interactive TUI or for --help: `-p`/`--print`/`--mode json|rpc`
 	// output is parsed by other programs (or is a model's answer) and must never
 	// be altered, so those modes leave stdout untouched.
-	const rewriteHelp = argv.includes("--help") || argv.includes("-h");
-	const machineOutput = argv.includes("-p") || argv.includes("--print") || argv.includes("--mode");
-	if (rewriteHelp || !machineOutput) {
+	const { AssistantMessageComponent, InteractiveMode, main, parseArgs, VERSION } = await import(resolve("@earendil-works/pi-coding-agent"));
+	const parsed = parseArgs(argv);
+	// pi dispatches its subcommands before parsing session options. They handle
+	// their own help flags. In a session, a flag can be a value or follow `--`.
+	const piCommand = ["auth", "config", "install", "list", "mcp", "remove", "uninstall", "update"].includes(argv[0]);
+	const rewriteHelp = piCommand ? argv.includes("--help") || argv.includes("-h") : parsed.help && !parsed.version && !parsed.export;
+	// A later version flag goes through pi so its argument diagnostics still run.
+	const rewriteVersion = !piCommand && parsed.version;
+	const interactive = process.stdin.isTTY && process.stdout.isTTY && !parsed.print && !parsed.mode;
+	if (rewriteHelp || rewriteVersion || interactive) {
 		const originalWrite = process.stdout.write.bind(process.stdout);
 		process.stdout.write = (chunk, ...rest) => {
 			if (typeof chunk === "string") {
+				if (rewriteVersion && chunk === `${VERSION}\n`) chunk = versionLine;
 				chunk = rebrandResumeHint(chunk, brand.bin);
 				if (rewriteHelp) {
 					// Standalone word "pi" only: preceded by start/whitespace/quote, and
@@ -288,8 +335,6 @@ export async function createApp({ appVersion, corePath, argv: processArgv, resol
 	}
 
 	// --- 4. Launch pi with the app's own update check ---------------------------
-	const { AssistantMessageComponent, InteractiveMode, main } = await import(resolve("@earendil-works/pi-coding-agent"));
-
 	// The two prototype patches below reach into pi internals that a pin bump can
 	// rename. A patch that does not take falls back to stock behaviour silently for
 	// users; with <envPrefix>_DEBUG=1 (ONECODE_DEBUG) it says so, and test/unit/app-bin-patches.test.ts

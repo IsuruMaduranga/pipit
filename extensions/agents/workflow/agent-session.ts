@@ -19,7 +19,7 @@ import { randomBytes } from "node:crypto";
 import os from "node:os";
 import { getAgentDir, type ModelRuntime, SessionManager, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { Api, Model } from "@earendil-works/pi-ai";
+import { type Api, type Model, validateToolArguments } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { whenAborted } from "../../lib/core/abort.ts";
 import { persistIfLarge, sessionResultsDir } from "../../lib/request/persisted-output.ts";
@@ -37,7 +37,7 @@ import { defaultDiscoverRoots, discoverPlugins } from "../../lib/plugins/plugins
 import { childExtensionPaths } from "../../lib/agents/child-extensions.ts";
 import { oneTurnHandbackSlot, subagentHandbackExtension } from "../../lib/agents/subagent-handback.ts";
 import type { SubagentDefault } from "../../lib/models/subagent-default.ts";
-import { expensiveModelGate, resolveSubagentModel, subagentModelMenu } from "../../lib/models/subagent-model.ts";
+import { expensiveModelGate, refusedChoiceMenuLines, resolveSubagentModel } from "../../lib/models/subagent-model.ts";
 import { withoutUnusable } from "../../lib/models/model-unusable.ts";
 import { cleanupWorktree, createWorktree, isGitRepo, type Worktree } from "../../lib/agents/agent-worktree.ts";
 import type { AgentCallOptions, AgentCallResult, AgentEffort, AgentRunUpdate, KeptWorktree } from "./types.ts";
@@ -91,7 +91,7 @@ export interface AgentRunnerOptions {
 /**
  * Judge one `agent()` prompt as a delegation before the child starts — the
  * same `Agent` check the main conversation's spawns and a subagent's nested
- * spawns go through (matcher DELEGATION_TOOLS; agents/subagents/index.ts). The one
+ * spawns go through (matcher DELEGATION_TOOLS; agents/subagents/nested-agent-tool.ts). The one
  * `workflow` call was classified when the script was submitted, but every
  * prompt is computed inside the vm afterwards, often from an earlier agent's
  * output, and until 2026-09-05 none of them was judged
@@ -167,19 +167,7 @@ export function resolveWorkflowAgentModel(input: WorkflowModelInput): {
 		requireImageInput: supportsImageInput(input.sessionModel),
 	});
 	if (resolution.unresolved) {
-		const fallback = resolveSubagentModel({
-			configuredDefault: input.configuredDefault,
-			sessionModel: input.sessionModel,
-			available: input.available,
-			requireImageInput: supportsImageInput(input.sessionModel),
-		});
-		const menu = subagentModelMenu({
-			available: input.available,
-			sessionModel: input.sessionModel,
-			defaultModel: fallback.model,
-			defaultSource: fallback.source,
-			requireImageInput: supportsImageInput(input.sessionModel),
-		});
+		const menu = refusedChoiceMenuLines({ configuredDefault: input.configuredDefault, sessionModel: input.sessionModel, available: input.available });
 		throw new WorkflowScriptError(
 			workflowResultText.callProblem({
 				kind: "modelUnavailable",
@@ -292,8 +280,9 @@ export class AgentRunner {
 		// An agent without a schema hands its answer back through SubagentHandback,
 		// as every child does; with a schema, structured_output is the hand-back.
 		const handback = opts.schema ? undefined : oneTurnHandbackSlot();
+		const structuredOutput = opts.schema ? buildStructuredOutputTool(opts.schema, capture) : undefined;
 		const customTools: ToolDefinition[] = [
-			...(opts.schema ? [buildStructuredOutputTool(opts.schema, capture)] : []),
+			...(structuredOutput ? [structuredOutput] : []),
 			// The MCP tools pi's tool flags kept in this session, as the subagent runner gives them.
 			...childMcpTools(mcpTools),
 		];
@@ -387,8 +376,8 @@ export class AgentRunner {
 			if (signal.aborted) throw new WorkflowScriptError(workflowResultText.runStop({ kind: "agentAborted" }));
 
 			let value: unknown;
-			if (opts.schema) {
-				value = await this.resolveStructuredOutput(session, capture, signal);
+			if (structuredOutput) {
+				value = await this.resolveStructuredOutput(session, capture, signal, structuredOutput);
 			} else {
 				// The handed-back report, else the agent's last message.
 				value = handback?.report ?? finalAssistantText(session.messages);
@@ -472,15 +461,14 @@ export class AgentRunner {
 		session: { prompt(text: string): Promise<void>; messages: AgentMessage[] },
 		capture: { called: boolean; value: unknown },
 		signal: AbortSignal,
+		tool: ToolDefinition,
 	): Promise<unknown> {
 		for (let attempt = 0; attempt < MAX_SCHEMA_RETRIES && !capture.called; attempt++) {
 			if (signal.aborted) throw new WorkflowScriptError(workflowResultText.runStop({ kind: "agentAborted" }));
 			await session.prompt(workflowResultText.structuredNudge);
 		}
 		if (capture.called) return capture.value;
-		// Last resort: extract a JSON object from the final assistant text.
-		const text = finalAssistantText(session.messages);
-		const extracted = extractJsonObject(text);
+		const extracted = extractStructuredOutput(finalAssistantText(session.messages), tool);
 		if (extracted !== undefined) return extracted;
 		throw new Error(workflowResultText.agentFailure({ kind: "noStructuredOutput" }));
 	}
@@ -519,8 +507,8 @@ function assertObjectSchema(schema: Record<string, unknown>): void {
 	}
 }
 
-/** Pull the first parseable JSON object/array out of free text (```json fences first). */
-function extractJsonObject(text: string): unknown {
+/** Try JSON in the final text against the same schema as a structured_output call. */
+function extractStructuredOutput(text: string, tool: ToolDefinition): unknown {
 	const fenced = text.match(/```(?:json)?\s*\n([\s\S]*?)\n```/);
 	const braceIndex = text.indexOf("{");
 	const bracketIndex = text.indexOf("[");
@@ -532,7 +520,7 @@ function extractJsonObject(text: string): unknown {
 	for (const candidate of candidates) {
 		if (!candidate) continue;
 		try {
-			return JSON.parse(candidate.trim());
+			return validateToolArguments(tool, { type: "toolCall", id: "", name: tool.name, arguments: JSON.parse(candidate) });
 		} catch {
 			// Try the next candidate form.
 		}

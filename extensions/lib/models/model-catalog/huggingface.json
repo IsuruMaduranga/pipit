@@ -1,5 +1,5 @@
 {
-	"fetchedAt": "2026-11-26T14:48:08.340Z",
+	"fetchedAt": "2026-12-01T08:23:55.965Z",
 	"source": "https://huggingface.co/api/models/",
 	"payload": {
 		"ByteDance-Seed/UI-TARS-1.5-7B": 8292166656,
@@ -109,7 +109,9 @@
 		"inclusionAI/Ling-3.0-flash-VL": 124848460496,
 		"inclusionAI/Ling-3.0-tiny": 7893392800,
 		"inclusionAI/Ling-3.1-flash": 572120680768,
+		"inclusionAI/Ling-3.2-air": 127920654544,
 		"inclusionAI/Ling-3.2-flash": null,
+		"inclusionAI/LingSante-3.1-air-VL": 124848460496,
 		"inference-net/schematron-v2-granite-4.0-h-micro": null,
 		"inference-net/schematron-v2-llama-3.2-3b": null,
 		"meituan-longcat/LongCat-2.0": 1775560491136,

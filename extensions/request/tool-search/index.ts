@@ -29,7 +29,7 @@
 import { sessionView } from "../../lib/agents/child-extensions.ts";
 import { activeProfile, toolSwitch } from "../../lib/profile/profile.ts";
 import { feature } from "../../lib/profile/feature.ts";
-import type { ExtensionAPI, SessionEntry } from "@earendil-works/pi-coding-agent";
+import { buildSessionProjection, type ExtensionAPI, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
 	DEFER_CHANNEL,
@@ -55,6 +55,7 @@ import {
 	callableDeferredTools,
 	reconcileActive,
 	WITHHOLD_CHANNEL,
+	type WithholdRequest,
 	DEFERRED_QUERY_CHANNEL,
 	type DeferredQuery,
 	deferredRemovedText,
@@ -98,7 +99,8 @@ function toolSearchExtension(pi: ExtensionAPI) {
 	// of a bare "not found": the registry itself can't answer that, since
 	// removal is what makes the name stop being deferred (searchable/loadable).
 	// A re-defer (a model change bringing it back) clears the name from here.
-	const withheldNames = new Set<string>();
+	// Each name maps to the tool's own note for a call to it or a `select:` of it (`WithholdRequest.missText`), when it sent one.
+	const withheld = new Map<string, string | undefined>();
 	let sessionStarted = false;
 	// After session_shutdown every pi.* call throws (the runner is invalidated,
 	// findings §8): an event that lands then must do nothing (LIFECYCLE-REVIEW L1).
@@ -123,7 +125,7 @@ function toolSearchExtension(pi: ExtensionAPI) {
 	 */
 	const refusedName = (name: string, model: typeof currentModel = currentModel) => name.length > maxToolNameLength(model?.api);
 	/** Withheld over WITHHOLD_CHANNEL, or refused by the current model's provider. */
-	const withdrawnName = (name: string) => withheldNames.has(name) || refusedName(name);
+	const withdrawnName = (name: string) => withheld.has(name) || refusedName(name);
 
 	/** Whether tool_search is registered; a `--tools` list without it turns deferral off (lib/request/deferred.ts). */
 	const deferring = () => deferralEnabled(pi.getAllTools());
@@ -253,7 +255,14 @@ function toolSearchExtension(pi: ExtensionAPI) {
 	 */
 	const branchUse = (branch: EntryLike[]) => {
 		if (used && sameEntries(used.entries, branch)) return used;
-		const inContext = inContextEntries(branch) as SessionEntry[];
+		let inContext = inContextEntries(branch) as SessionEntry[];
+		// A recovery can keep the raw call and result but omit both from what
+		// the model sees. Only edited histories need pi's projected messages.
+		if (inContext.some((entry) => entry.type === "context_edit")) {
+			inContext = buildSessionProjection(inContext).entries.flatMap(({ sourceEntry, messages }) =>
+				sourceEntry.type === "message" && messages.length > 0 ? [{ ...sourceEntry, message: messages[0] }] : [],
+			);
+		}
 		const loads = toolSearchLoads(inContext);
 		used = { entries: [...branch], loads, inUse: toolsInUse(inContext, loads) };
 		return used;
@@ -276,10 +285,10 @@ function toolSearchExtension(pi: ExtensionAPI) {
 	// built-ins included (lib/profile/profile.ts). With the tools the model's
 	// provider refuses by name, they are the tools that are never active.
 	const profileDisabled = activeProfile().disabledTools;
-	const blockedName = (name: string) => withheldNames.has(name) || profileDisabled.has(name);
+	const blockedName = (name: string) => withheld.has(name) || profileDisabled.has(name);
 	const neverActive = (registered: ReadonlySet<string>, model: typeof currentModel) => {
 		const refused = [...registered].filter((name) => refusedName(name, model));
-		return profileDisabled.size === 0 && refused.length === 0 ? withheldNames : new Set([...withheldNames, ...profileDisabled, ...refused]);
+		return new Set([...withheld.keys(), ...profileDisabled, ...refused]);
 	};
 	/**
 	 * The active set `next` with the up-front tools the name limit withdrew on
@@ -304,7 +313,7 @@ function toolSearchExtension(pi: ExtensionAPI) {
 		if (!alive()) return;
 		const all = pi.getAllTools();
 		const registered = new Set(all.map((tool) => tool.name));
-		const adopted = profileDeferred.filter((name) => registered.has(name) && !deferredRegistry.has(name) && !withheldNames.has(name));
+		const adopted = profileDeferred.filter((name) => registered.has(name) && !deferredRegistry.has(name) && !withheld.has(name));
 		for (const name of adopted) deferredRegistry.add({ name });
 		if (adopted.length > 0 && sessionStarted) publishListing();
 		const branch = branchOf(owner);
@@ -391,7 +400,7 @@ function toolSearchExtension(pi: ExtensionAPI) {
 	pi.events.on(DEFER_CHANNEL, (data) => {
 		const request = data as DeferRequest;
 		// A withheld tool brought back is available again, deferred or not.
-		if (request?.name) withheldNames.delete(request.name);
+		if (request?.name) withheld.delete(request.name);
 		// The profile's choice wins: a tool it turns off or keeps up front is never deferred.
 		const sw = request?.name ? toolSwitch(request.name) : undefined;
 		if (sw?.enabled === false) return;
@@ -413,11 +422,12 @@ function toolSearchExtension(pi: ExtensionAPI) {
 	});
 
 	pi.events.on(WITHHOLD_CHANNEL, (data) => {
-		const name = (data as { name?: string } | undefined)?.name;
+		const { name, missText } = (data as Partial<WithholdRequest> | undefined) ?? {};
 		// A tool the profile keeps up front was never in the registry; it is
 		// withheld all the same (the base's model gates still apply to it).
 		if (!name || (!deferredRegistry.remove(name) && toolSwitch(name)?.deferred !== false)) return;
-		withheldNames.add(name);
+		// A repeat withhold without a note keeps the note sent before.
+		withheld.set(name, missText || withheld.get(name));
 		if (!alive()) return;
 		reconcileNow();
 		publishListing();
@@ -443,14 +453,17 @@ function toolSearchExtension(pi: ExtensionAPI) {
 		currentModel = event.model;
 		reconcileNow();
 	});
-	// Every turn's tools are fixed right after this (pi's prepareRequest): the
-	// tools the request announces callable must be active by then. The listing
-	// follows the turn's model: unchanged text while it stays in one family, and
-	// inside an epoch message 1 is the record either way.
-	pi.on("turn_start", (_event, ctx) => {
+	const prepareTools = (model: typeof currentModel) => {
 		freshLoads.clear();
-		if (ctx?.model) currentModel = ctx.model;
+		if (model) currentModel = model;
 		reconcileNow();
+	};
+	// A registration after session_start can reactivate explicitly selected tools.
+	// Pi records the opening declarations before turn_start, then snapshots the
+	// executable tools at prepareRequest. Both must see the reconciled loadout.
+	pi.on("before_agent_start", (_event, ctx) => prepareTools(ctx.model));
+	pi.on("turn_start", (_event, ctx) => {
+		prepareTools(ctx?.model);
 		publishListing();
 	});
 
@@ -460,6 +473,7 @@ function toolSearchExtension(pi: ExtensionAPI) {
 	// Code declares a deferred tool only while a reference to it is in the
 	// history), unless the reconciler keeps it.
 	pi.on("session_compact", (_event, ctx) => {
+		freshLoads.clear();
 		reconcile(ctx?.sessionManager, ctx?.model ?? currentModel);
 		publishListing();
 	});
@@ -485,7 +499,7 @@ function toolSearchExtension(pi: ExtensionAPI) {
 			// name it cannot load there either.
 			pi.events.emit(REMINDER_CHANNEL, {
 				key: `deferred-miss-${name}`,
-				text: withheldMissReminderText(name),
+				text: withheld.get(name) ?? withheldMissReminderText(name),
 			});
 		} else if (deferredRegistry.has(name) && deferring()) {
 			// Without tool_search there is nothing to steer a deferred-tool miss to.
@@ -537,20 +551,22 @@ function toolSearchExtension(pi: ExtensionAPI) {
 			const notFound = unmatched.filter((request) => !alreadyActive(request.name));
 			// A withheld name can still sit in the frozen listing (withdrawn by a model
 			// change after the first request), so it gets "do not retry", not a
-			// spelling hint. Both notes quote the model's own spelling.
+			// spelling hint. Both notes quote the model's own spelling. A withheld
+			// tool's own note (where its work goes instead) follows, as on a call to it.
 			const withdrawn = [...new Set(notFound.filter((n) => withdrawnName(n.name)).map((n) => n.asWritten))];
+			const withdrawnNotes = [...new Set(notFound.flatMap((n) => withheld.get(n.name) ?? []))];
 			const missing = [...new Set(notFound.filter((n) => !withdrawnName(n.name)).map((n) => n.asWritten))];
 
 			if (matches.length === 0 && eager.length > 0) {
 				return {
-					content: [{ type: "text", text: toolSearchResultText.result({ added: [], already: eager, refused: [], missing, withdrawn }) }],
+					content: [{ type: "text", text: toolSearchResultText.result({ added: [], already: eager, refused: [], missing, withdrawn, withdrawnNotes }) }],
 					details: { matches: eager, added: [] as string[], notFound, refused: [] as string[] },
 				};
 			}
 
 			if (matches.length === 0) {
 				return {
-					content: [{ type: "text", text: toolSearchResultText.noMatch({ query: params.query, missing, withdrawn, loadable: available.map((t) => t.name) }) }],
+					content: [{ type: "text", text: toolSearchResultText.noMatch({ query: params.query, missing, withdrawn, withdrawnNotes, loadable: available.map((t) => t.name) }) }],
 					details: { matches: [] as string[], added: [] as string[], notFound, refused: [] as string[], ...shownLine(`No tools matched "${params.query}"`, "error") },
 					isError: true,
 				};
@@ -573,7 +589,7 @@ function toolSearchExtension(pi: ExtensionAPI) {
 			const loaded = [...new Set([...matchNames, ...eager])].filter((name) => now.has(name));
 			const already = loaded.filter((name) => !added.includes(name));
 			return {
-				content: [{ type: "text", text: toolSearchResultText.result({ added, already, refused, missing, withdrawn }) }],
+				content: [{ type: "text", text: toolSearchResultText.result({ added, already, refused, missing, withdrawn, withdrawnNotes }) }],
 				details: { matches: loaded, added, notFound, refused },
 				isError: loaded.length === 0,
 			};

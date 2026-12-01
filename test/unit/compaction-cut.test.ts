@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { claudeCodeCut, type CutEntry, lastReplyCut, moveCut, spanMessages } from "../../extensions/context/compaction/cut.ts";
+import { claudeCodeCut, type CutEntry, keepsMessages, lastReplyCut, moveCut, spanMessages } from "../../extensions/context/compaction/cut.ts";
 
 type Msg = { role: string; content?: unknown; stopReason?: string };
 const msg = (id: string, role: string, extra: Partial<Msg> = {}): CutEntry & { message: Msg } => ({
@@ -123,6 +123,19 @@ describe("moveCut", () => {
 });
 
 describe("claudeCodeCut", () => {
+	it("moves the cut across a system update using only the conversation in either direction", () => {
+		const entries = [msg("u1", "user"), msg("a1", "assistant"), msg("s", "system"), msg("u2", "user")];
+		const prep = { firstKeptEntryId: "u2", messagesToSummarize: [entries[0].message, entries[1].message], turnPrefixMessages: [], isSplitTurn: false };
+		const back = claudeCodeCut(entries, prep, toMessages);
+		expect(back.firstKeptEntryId).toBe("a1");
+		expect(back.preparation.messagesToSummarize).toEqual([entries[0].message]);
+
+		entries.push(msg("a2", "assistant"));
+		const forward = claudeCodeCut(entries, { ...prep, firstKeptEntryId: "a1", messagesToSummarize: [entries[0].message] }, toMessages);
+		expect(forward.firstKeptEntryId).toBe("a2");
+		expect(forward.preparation.messagesToSummarize).toEqual([entries[0].message, entries[1].message, entries[3].message]);
+	});
+
 	it("moves pi's preparation and kept entry to the last reply, and leaves them when nothing moves", () => {
 		const entries = [msg("u1", "user"), msg("a1", "assistant"), msg("u2", "user"), msg("a2", "assistant")];
 		const prep = { firstKeptEntryId: "u2", messagesToSummarize: [entries[0].message, entries[1].message], turnPrefixMessages: [], isSplitTurn: false };
@@ -131,5 +144,19 @@ describe("claudeCodeCut", () => {
 		expect(moved.preparation.messagesToSummarize.map((m) => m.role)).toEqual(["user", "assistant", "user"]);
 		const atReply = { ...prep, firstKeptEntryId: "a2" };
 		expect(claudeCodeCut(entries, atReply, toMessages)).toEqual({ preparation: atReply, firstKeptEntryId: "a2" });
+	});
+});
+
+describe("keepsMessages", () => {
+	it("is true when the entries from the first kept one project to a message", () => {
+		const entries = [msg("u1", "user"), msg("a1", "assistant"), { id: "m1", type: "model_change" }];
+		expect(keepsMessages(entries, "a1", toMessages)).toBe(true);
+	});
+
+	it("is false when nothing from the first kept entry on reaches the context", () => {
+		const entries = [msg("u1", "user"), msg("a1", "assistant"), { id: "m1", type: "model_change" }, { id: "e1", type: "context_edit", targetId: "a1", replacement: null }];
+		expect(keepsMessages(entries, "m1", toMessages)).toBe(false);
+		expect(keepsMessages(entries, "a1", toMessages)).toBe(false);
+		expect(keepsMessages(entries, "gone", toMessages)).toBe(false);
 	});
 });

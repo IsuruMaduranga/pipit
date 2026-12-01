@@ -76,6 +76,7 @@ import { powerShellParser } from "../../lib/shell-run/shell-spawn.ts";
 import { grantCommandHosts, sandboxGateFacts } from "../../lib/shell-run/sandbox.ts";
 import { powershellReadOnly } from "../../lib/shell/powershell-rules.ts";
 import { isShellTool } from "../../lib/rules/matcher.ts";
+import { isPeerSend } from "../../lib/peers/address.ts";
 import { gitStatusOutput } from "../../lib/context/git.ts";
 import { gitStatusMeta, gitStatusMetaArgs, reachesIgnoredFiles, wantsGitStatusMeta } from "./auto-mode/git-status-meta.ts";
 import { actionResolvedPaths } from "./auto-mode/resolved-paths-meta.ts";
@@ -1300,13 +1301,16 @@ function permissionsExtension(pi: ExtensionAPI) {
 	const gatePrompt = <T>(ctx: ExtensionContext, attention: string | undefined, signal: AbortSignal | undefined, open: () => Promise<T>): Promise<T | undefined> =>
 		serializePrompt(() => bindGatePrompt(pi.events, ctx)(attention, signal, open), signal);
 
+	const denialFeedback = (ctx: ExtensionContext, choice: string | undefined, signal: AbortSignal | undefined) =>
+		choice === undefined ? undefined : gatePrompt(ctx, undefined, signal, () => ctx.ui.input("What should the agent do instead?", "Optional — press Esc to skip", { signal }));
+
 	// A prompt another extension raises (the sandbox's host question) takes its turn in the same queue.
 	pi.events.on(GATE_PROMPT_REQUEST_CHANNEL, (data) => {
 		const request = data as GatePromptRequest;
 		request.taken = true;
 		void serializePrompt(() => openGatePrompt({ events: pi.events, attention: request.attention, signal: request.signal, hasUI: request.hasUI, open: request.open }), request.signal).then(
-			(answer) => request.settle(answer),
-			() => request.settle(undefined),
+			request.settle,
+			request.reject,
 		);
 	});
 
@@ -1332,9 +1336,7 @@ function permissionsExtension(pi: ExtensionAPI) {
 		logDecision(ctx, { tool: toolName, subject, outcome: allowed ? "allow" : "block", source: "user", transcriptTooLong: true, reason });
 		if (allowed) return undefined;
 		if (!signal?.aborted && choice === NO) {
-			const feedback = await gatePrompt(ctx, undefined, signal, () =>
-				ctx.ui.input("What should the agent do instead?", "Optional — press Esc to skip", { signal }),
-			);
+			const feedback = await denialFeedback(ctx, choice, signal);
 			return { block: true, reason: userDenialText(feedback) };
 		}
 		return { block: true, reason: refusalText({ kind: "manualApprovalWithheld" }) };
@@ -1477,6 +1479,7 @@ function permissionsExtension(pi: ExtensionAPI) {
 				secretPaths,
 				workspaceDirs: dirs,
 				claudeCodeFastPaths: usesClaudeCodeFastPaths(ctx.model),
+				peerSend: isPeerSend(normalizedTool, event.input),
 				blockReadsOutsideWorkingDirectories: blockOutsideReads,
 				readOnlyDirs: readOnlyDirPaths,
 				powershellParse,
@@ -1548,7 +1551,7 @@ function permissionsExtension(pi: ExtensionAPI) {
 
 		if (result.decision === "allow" && !floorReason) {
 			if (mode === "auto") {
-				if (result.cause === "read-only") logDecision(ctx, { tool: event.toolName, subject: matchSubject, outcome: "allow", source: "pre-gate" });
+				if (result.cause === "read-only" || result.cause === "preapproved") logDecision(ctx, { tool: event.toolName, subject: matchSubject, outcome: "allow", source: "pre-gate" });
 				noteAllow();
 			}
 			return undefined;
@@ -1728,10 +1731,7 @@ function permissionsExtension(pi: ExtensionAPI) {
 		// The "tell the agent what to do differently" option has to actually carry
 		// the user's words, or the model is left guessing why it was stopped. Esc
 		// on the prompt (no choice) rejects without asking.
-		const feedback =
-			choice === undefined
-				? undefined
-				: await gatePrompt(ctx, undefined, ctx.signal, () => ctx.ui.input("What should the agent do instead?", "Optional — press Esc to skip", { signal: ctx.signal }));
+		const feedback = await denialFeedback(ctx, choice, ctx.signal);
 		// Claude Code's cancelAndAbort: a rejection without the user's words stops
 		// the turn and waits for them; with words, the model acts on them. pi reads
 		// an abort before the block (the result would say "Operation aborted"), so
@@ -1810,6 +1810,7 @@ function permissionsExtension(pi: ExtensionAPI) {
 			workspaceDirs,
 			// The child's own model: a cheaper subagent gets the stricter gate.
 			claudeCodeFastPaths: usesClaudeCodeFastPaths(call.model),
+			peerSend: isPeerSend(normalizedTool, input),
 			blockReadsOutsideWorkingDirectories: blockOutsideReads,
 			readOnlyDirs: call.resultsDirPath && resultsDirPath ? [...readOnlyDirPaths, resultsDirPath] : readOnlyDirPaths,
 			powershellParse,
@@ -1931,7 +1932,7 @@ function permissionsExtension(pi: ExtensionAPI) {
 			sessionAllows.push(grant.rule);
 			return undefined;
 		}
-		const feedback = await gatePrompt(ctx, undefined, call.signal, () => ctx.ui.input("What should the agent do instead?", "Optional — press Esc to skip", { signal: call.signal }));
+		const feedback = await denialFeedback(ctx, choice, call.signal);
 		return {
 			block: true,
 			reason: userDenialText(feedback),
